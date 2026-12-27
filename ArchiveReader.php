@@ -96,16 +96,47 @@ abstract class ArchiveReader
 	}
 
 	/**
-	 * Converts a numeric value passed by reference to a hexadecimal string.
+	 * Formats integer archive fields, including unsigned 64-bit decimal strings.
 	 *
 	 * @param   mixed  $value  the numeric value to convert
 	 * @return  void
 	 */
 	public static function convert2hex(&$value): void
 	{
-		if (is_numeric($value)) {
-			$value = base_convert($value, 10, 16);
+		if (is_int($value) && $value >= 0) {
+			$value = dechex($value);
+			return;
 		}
+		if (!is_numeric($value)) {
+			return;
+		}
+
+		$decimal = is_float($value) && floor($value) === $value ? sprintf('%.0F', $value) : (string) $value;
+		if (!preg_match('/^[+-]?0*([0-9]{1,20})$/D', $decimal, $matches)) {
+			return;
+		}
+		$digits = $matches[1];
+		if ((string) (int) $digits === $digits) {
+			$value = dechex((int) $digits);
+			return;
+		}
+
+		// base_convert() loses precision above PHP_INT_MAX and emits a notice on PHP 8.6.
+		$hex = '';
+		while ($digits !== '') {
+			$quotient = '';
+			$remainder = 0;
+			for ($i = 0, $length = strlen($digits); $i < $length; $i++) {
+				$number = $remainder * 10 + (int) $digits[$i];
+				if ($quotient !== '' || $number >= 16) {
+					$quotient .= intdiv($number, 16);
+				}
+				$remainder = $number % 16;
+			}
+			$hex = dechex($remainder).$hex;
+			$digits = $quotient;
+		}
+		$value = $hex;
 	}
 
 	/**
@@ -115,10 +146,14 @@ abstract class ArchiveReader
 	 * limitations - filesize() returns a signed long - and so needs hackery.
 	 *
 	 * @param   string   $file  full path to the file
-	 * @return  integer|float   the file size in bytes
+	 * @return  integer|float|false   the file size in bytes or false on failure
 	 */
 	public static function getFileSize($file)
 	{
+		if (strpos($file, "\0") !== false) {
+			return false;
+		}
+
 		// 64-bit systems should be OK
 		if (PHP_INT_SIZE > 4) {
 			return filesize($file);
@@ -171,7 +206,7 @@ abstract class ArchiveReader
 	 */
 	public static function makeDirectory($dir): bool
 	{
-		if (file_exists($dir)) {
+		if (strpos($dir, "\0") !== false || file_exists($dir)) {
 			return false;
 		}
 
@@ -273,6 +308,10 @@ abstract class ArchiveReader
 			return false;
 		}
 
+		if (strpos($file, "\0") !== false) {
+			$this->error = 'Invalid archive path';
+			return false;
+		}
 		if (!$file || !($archive = realpath($file)) || !is_file($archive)) {
 			$this->error = "File does not exist ($file)";
 			return false;
@@ -687,6 +726,10 @@ abstract class ArchiveReader
 	/** Publish the destination only after the producer and all writes succeed. */
 	private function writeDestination($destination, callable $nextChunk)
 	{
+		if (strpos($destination, "\0") !== false) {
+			$this->error = 'Invalid destination path';
+			return false;
+		}
 		$dir = realpath(dirname($destination));
 		if (!$dir || !is_dir($dir) || (file_exists($destination) && (!is_file($destination) || !is_writable($destination)))
 			|| ($this->file && realpath($destination) === $this->file)) {

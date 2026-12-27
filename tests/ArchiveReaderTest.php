@@ -1,6 +1,9 @@
 <?php
 
 use dariusiii\rarinfo\ArchiveReader;
+use dariusiii\rarinfo\RarInfo;
+use dariusiii\rarinfo\SzipInfo;
+use dariusiii\rarinfo\ZipInfo;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -382,6 +385,39 @@ class ArchiveReaderTest extends TestCase
 				$this->assertFalse($reader->$method($source, false, $range));
 			}
 		}
+	}
+
+	public function testNullBytesInFilesystemPathsAreRejected(): void
+	{
+		$path = $this->testFile."\0suffix";
+		$this->assertFalse(ArchiveReader::getFileSize($path));
+		$this->assertFalse(ArchiveReader::makeDirectory($path));
+		$reader = new TestArchiveReader;
+		$this->assertFalse($reader->open($path));
+		$this->assertNotEmpty($reader->error);
+		$this->assertTrue($reader->setData('abc'));
+		$this->assertFalse($reader->saveRange([0, 1], $path));
+		$this->assertNotEmpty($reader->error);
+
+		foreach ([new RarInfo, new ZipInfo, new SzipInfo] as $archive) {
+			try {
+				$archive->setExternalClient(PHP_BINARY."\0suffix");
+				$this->fail('Invalid client path accepted');
+			} catch (InvalidArgumentException $e) {
+				$this->assertStringContainsString('Not a valid client', $e->getMessage());
+			}
+		}
+	}
+
+	public function testHexadecimalBlockValuesPreserveUnsignedIntegers(): void
+	{
+		$values = [0, 255, '4294967295', '9223372036854775808', '18446744073709551615', 'file.txt'];
+		array_walk($values, [ArchiveReader::class, 'convert2hex']);
+		$this->assertSame(['0', 'ff', 'ffffffff', '8000000000000000', 'ffffffffffffffff', 'file.txt'], $values);
+
+		$rar = new RarInfo($this->testFile);
+		$blocks = $rar->getBlocks(true, true);
+		$this->assertSame(dechex(RarInfo::BLOCK_MARK), $blocks[0]['head_type']);
 	}
 
 	public function testTemporaryFilesArePrivateAndIndependent(): void

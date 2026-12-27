@@ -109,6 +109,23 @@ class Par2InfoTest extends TestCase
 		$this->assertSame('Created by QuickPar 0.4', $par2->client);
 	}
 
+	public function testFormFeedsArePreservedBeforePacketPadding(): void
+	{
+		$data = '';
+		$packets = [
+			Par2Info::PACKET_FILEDESC => str_repeat("\0", 56)."a\f\0\0",
+			Par2Info::PACKET_CREATOR => "tool\f\0\0\0",
+		];
+		foreach ($packets as $type => $payload) {
+			$body = str_repeat("\0", 16).$type.$payload;
+			$data .= Par2Info::PACKET_MARKER.pack('V2', 32 + strlen($body), 0).md5($body, true).$body;
+		}
+		$reader = new Par2Info;
+		$this->assertTrue($reader->setData($data));
+		$this->assertSame(["a\f"], array_column($reader->getFileList(), 'name'));
+		$this->assertSame("tool\f", $reader->client);
+	}
+
 	public function testPacketLengthsAndRecoveryCountsRespectPacketBoundaries(): void
 	{
 		$reader = new Par2Info;

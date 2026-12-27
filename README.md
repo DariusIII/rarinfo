@@ -297,6 +297,6 @@ above override the [local test paths](tests/bin/README.md). CI uses standalone
 PHPUnit 8.5 for PHP 7.2 and PHPUnit 9.6 for later PHP versions, keeping the
 development lockfile separate from runtime compatibility testing.
 
-The full suite was verified locally on PHP 7.3, 7.4, 8.1, 8.3, 8.4 and 8.5.
+The full suite was verified locally on PHP 7.3, 7.4, 8.1, 8.3, 8.4, 8.5 and 8.6.
+CI runs the external extraction tests on PHP 8.5 and 8.6.
 Nested listing and extraction smoke tests also passed on PHP 7.2, 8.0 and 8.2.
-PHP 8.6 is included in the CI matrix and was unavailable for local verification.

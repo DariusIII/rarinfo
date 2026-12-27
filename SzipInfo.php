@@ -343,7 +343,7 @@ class SzipInfo extends ArchiveReader
 	 */
 	public function setExternalClient($client): void
 	{
-		if ($client && (!is_file($client) || !is_executable($client))) {
+		if ($client && (strpos($client, "\0") !== false || !is_file($client) || !is_executable($client))) {
 			throw new \InvalidArgumentException("Not a valid client: {$client}");
 		}
 

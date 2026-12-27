@@ -86,6 +86,8 @@ class Par2Info extends ArchiveReader
 	 */
 	public const FORMAT_PACKET_FILEDESC = 'H32file_id/H32file_hash/H32file_hash_16K/Vfile_length/Vfile_length_high';
 
+	// Keep the pre-8.6 rtrim character set. A form feed can be part of a filename.
+	private const TRAILING_PADDING = " \t\n\r\0\v";
 
 	// ------ Instance variables and methods ---------------------------------------
 
@@ -445,7 +447,7 @@ class Par2Info extends ArchiveReader
 			$packet += self::unpack(self::FORMAT_PACKET_FILEDESC, $this->read(56));
 			$packet['file_length'] = self::int64($packet['file_length'], $packet['file_length_high']);
 			$len = ($packet['offset'] + $packet['head_length']) - $this->offset;
-			$packet['file_name'] = rtrim($this->read($len));
+			$packet['file_name'] = rtrim($this->read($len), self::TRAILING_PADDING);
 
 			// Add ID to the stored file list so we don't double-count
 			if (!isset($this->fileIDs[$packet['file_id']])) {
@@ -475,7 +477,7 @@ class Par2Info extends ArchiveReader
 		elseif ($packet['head_type'] === self::PACKET_CREATOR) {
 			$len = ($packet['offset'] + $packet['head_length']) - $this->offset;
 			$packet['client'] = $this->read($len);
-			$this->client = rtrim($packet['client']);
+			$this->client = rtrim($packet['client'], self::TRAILING_PADDING);
 		}
 	}
 

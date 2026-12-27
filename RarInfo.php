@@ -536,7 +536,7 @@ class RarInfo extends ArchiveReader
 	 */
 	public function setExternalClient($client): void
 	{
-		if ($client && (!is_file($client) || !is_executable($client))) {
+		if ($client && (strpos($client, "\0") !== false || !is_file($client) || !is_executable($client))) {
 			throw new \InvalidArgumentException("Not a valid client: {$client}");
 		}
 
@@ -608,7 +608,7 @@ class RarInfo extends ArchiveReader
 
 		// Use hexadecimal values?
 		if ($asHex) {
-			array_walk_recursive($b, ['self', 'convert2hex']);
+			array_walk_recursive($b, [self::class, 'convert2hex']);
 		}
 
 		// Sanity check filename length
