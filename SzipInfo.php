@@ -430,6 +430,7 @@ class SzipInfo extends ArchiveReader
 
 		}
 
+		$hasCompleteNextHeader = false;
 		if ($startPos !== false) {
 
 			// Unpack the Start header
@@ -440,6 +441,9 @@ class SzipInfo extends ArchiveReader
 				return false;
 			}
 			$this->headers[] = $header;
+
+			// A fragment can still contain the entire declared next header.
+			$hasCompleteNextHeader = $header['next_head_size'] <= $this->length - $header['next_offset'];
 
 			// Go to the next header if available
 			$this->seek(min($header['next_offset'], $this->length));
@@ -481,7 +485,7 @@ class SzipInfo extends ArchiveReader
 
 				// No more readable data, or read error
 			} catch (\Exception $e) {
-				if ($this->isFragment && !empty($this->headers) && !$this->error) {
+				if ($this->isFragment && !$hasCompleteNextHeader && !empty($this->headers) && !$this->error) {
 					break;
 				}
 				$this->error = $this->error ?: $e->getMessage();
