@@ -430,7 +430,7 @@ class SzipInfo extends ArchiveReader
 
 		}
 
-		$hasCompleteNextHeader = false;
+		$nextHeaderEnd = null;
 		if ($startPos !== false) {
 
 			// Unpack the Start header
@@ -443,7 +443,9 @@ class SzipInfo extends ArchiveReader
 			$this->headers[] = $header;
 
 			// A fragment can still contain the entire declared next header.
-			$hasCompleteNextHeader = $header['next_head_size'] <= $this->length - $header['next_offset'];
+			if ($header['next_head_size'] <= $this->length - $header['next_offset']) {
+				$nextHeaderEnd = $header['next_offset'] + $header['next_head_size'];
+			}
 
 			// Go to the next header if available
 			$this->seek(min($header['next_offset'], $this->length));
@@ -458,10 +460,11 @@ class SzipInfo extends ArchiveReader
 			$this->seek($startPos);
 		}
 
-		// Analyze all headers
-		while ($this->offset < $this->length) {
-			try {
-
+		// Keep trailing bytes out of header reads, seeks and count checks.
+		$sourceLength = $this->length;
+		try {
+			$this->length = $nextHeaderEnd ?? $sourceLength;
+			while ($this->offset < $this->length) {
 				// Get the next header
 				if (($header = $this->readNextHeader()) === false) {
 					return false;
@@ -479,19 +482,18 @@ class SzipInfo extends ArchiveReader
 				if ($header['offset'] === $this->offset) {
 					$this->error = 'Parsing seems to be stuck';
 					$this->close();
-
 					return false;
 				}
-
-				// No more readable data, or read error
-			} catch (\Exception $e) {
-				if ($this->isFragment && !$hasCompleteNextHeader && !empty($this->headers) && !$this->error) {
-					break;
-				}
+			}
+		} catch (\Exception $e) {
+			// Preserve partial results when a fragment may be missing header bytes.
+			if (!$this->isFragment || $nextHeaderEnd !== null || empty($this->headers) || $this->error) {
 				$this->error = $this->error ?: $e->getMessage();
 				$this->close();
 				return false;
 			}
+		} finally {
+			$this->length = $sourceLength;
 		}
 
 		// Check for valid headers

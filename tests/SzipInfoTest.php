@@ -417,6 +417,22 @@ class SzipInfoTest extends TestCase
 		$this->assertSame(0, $file['compressed']);
 	}
 
+	public function testIgnoresTrailingDataAfterTheDeclaredNextHeader(): void
+	{
+		$data = file_get_contents($this->fixturesDir.'/store_method.7z');
+		$reader = new SzipInfo;
+		$this->assertTrue($reader->setData($data), $reader->error);
+		$headers = $reader->getHeaders();
+		$files = $reader->getFileList();
+
+		// A trailing Files Info marker must not start another file table.
+		foreach ([true, false] as $isFragment) {
+			$this->assertTrue($reader->setData($data."\x05", $isFragment), $reader->error);
+			$this->assertSame($headers, $reader->getHeaders());
+			$this->assertSame($files, $reader->getFileList());
+		}
+	}
+
 	public function testRejectsImpossibleCountsInCompleteFragmentHeaders(): void
 	{
 		// The entire next header is present, but there is no room for 4096 entries.
@@ -427,6 +443,14 @@ class SzipInfoTest extends TestCase
 		$reader = new SzipInfo;
 		$this->assertFalse($reader->setData($data, true));
 		$this->assertStringContainsString('entry count', $reader->error);
+
+		// Padding outside the header cannot supply the missing bits for 4096 entries.
+		$padded = $data.str_repeat("\x00", 510);
+		foreach ([true, false] as $isFragment) {
+			$this->assertFalse($reader->setData($padded, $isFragment));
+			$this->assertStringContainsString('entry count', $reader->error);
+			$this->assertSame([], $reader->getFileList());
+		}
 	}
 
 	public function testAcceptsTruncatedNextHeaderInFragmentMode(): void
