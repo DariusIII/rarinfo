@@ -121,14 +121,24 @@ class PipeReaderTest extends TestCase
 		$reader->open($command);
 		$this->assertEmpty($reader->error);
 
+		$lines = file($file);
 		$line = $reader->readLine();
-		$this->assertSame("; example comment\r\n", $line);
-		while ($data = $reader->readLine()) {
+		$this->assertSame($lines[0], $line);
+		while (($data = $reader->readLine()) !== false) {
 			$line = $data;
 		}
-		$this->assertSame("testrar.rar 36fbdd27\r\n", $line);
+		$this->assertSame(end($lines), $line);
 		$this->assertFalse($data);
 		$this->assertSame($reader->offset, $reader->tell());
+	}
+
+	public function testZeroIsNotEndOfOutput(): void
+	{
+		$reader = new PipeReader(escapeshellarg(PHP_BINARY).' -r '.escapeshellarg('echo 0;'));
+		$this->assertSame('', $reader->read(0));
+		$this->assertSame('0', $reader->readAll());
+		$reader->close();
+		$this->assertSame(0, $reader->exitCode);
 	}
 
 } // End PipeReaderTest

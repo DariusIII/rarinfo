@@ -94,7 +94,7 @@ class PipeReader
 	 */
 	public function read($num, $confirm = true): string
 	{
-		if ($num < 1) {
+		if ($num < 0) {
 			throw new \InvalidArgumentException("Could not read {$num} bytes from offset {$this->offset}");
 		}
 		
@@ -107,6 +107,10 @@ class PipeReader
 			$read = ''; $rlen = $num;
 			while ($rlen > 0 && !feof($this->handle)) {
 				$data  = fread($this->handle, min($this->maxReadBytes, $rlen));
+				if ($data === false || ($data === '' && !feof($this->handle))) {
+					$this->error = 'Could not read command output';
+					break;
+				}
 				$rlen -= strlen($data);
 				$read .= $data;
 			}
@@ -133,7 +137,7 @@ class PipeReader
 	public function readAll(): string
 	{
 		$data = '';
-		while ($read = $this->read($this->maxReadBytes, false)) {
+		while (($read = $this->read($this->maxReadBytes, false)) !== '') {
 			$data .= $read;
 		}
 

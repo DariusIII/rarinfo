@@ -507,19 +507,7 @@ class RarInfo extends ArchiveReader
 	 */
 	public function getFileData($filename)
 	{
-		// Check that blocks are stored and data source is available
-		if (empty($this->blocks) || ($this->data === '' && $this->handle === null)) {
-			return false;
-		}
-
-		// Get the absolute start/end positions
-		if (!($info = $this->getFileInfo($filename)) || empty($info['range'])) {
-			$this->error = "Could not find file info for: ({$filename})";
-			return false;
-		}
-		$this->error = '';
-
-		return $this->getRange(explode('-', $info['range']));
+		return $this->readFileEntry($filename);
 	}
 
 	/**
@@ -536,19 +524,7 @@ class RarInfo extends ArchiveReader
 	 */
 	public function saveFileData($filename, $destination)
 	{
-		// Check that blocks are stored and data source is available
-		if (empty($this->blocks) || ($this->data === '' && $this->handle === null)) {
-			return false;
-		}
-
-		// Get the absolute start/end positions
-		if (!($info = $this->getFileInfo($filename)) || empty($info['range'])) {
-			$this->error = "Could not find file info for: ({$filename})";
-			return false;
-		}
-		$this->error = '';
-
-		return $this->saveRange(explode('-', $info['range']), $destination);
+		return $this->readFileEntry($filename, $destination);
 	}
 
 	/**
@@ -581,80 +557,7 @@ class RarInfo extends ArchiveReader
 	 */
 	public function extractFile(string $filename, ?string $destination = null, ?string $password = null)
 	{
-		if (!$this->externalClient || (!$this->file && !$this->data)) {
-			$this->error = 'An external client and valid data source are needed';
-			return false;
-		}
-
-		// Check that the file is extractable
-		if (!($info = $this->getFileInfo($filename))) {
-			$this->error = "Could not find file info for: ({$filename})";
-			return false;
-		}
-		if ($password === null && !empty($info['pass'])) {
-			$this->error = "The file is passworded: ({$filename})";
-			return false;
-		}
-
-		// Set the data file source
-		$source = $this->file ? : $this->createTempDataFile();
-
-		// Ensure that internal file paths are valid for Mac/*nix
-		if (DIRECTORY_SEPARATOR !== '\\') {
-			$filename = str_replace('\\', '/', $filename);
-		}
-		
-		// Sanitize NULL bytes
-		$filename = $this->sanitizeString($filename);
-
-		// Set the external command
-		$pass = $password ? '-p'.escapeshellarg($password) : '-p-';
-		$command = '"'.$this->externalClient.'"'
-			." p -kb -y -c- -ierr -ip {$pass} -- "
-			.escapeshellarg($source).' '.escapeshellarg($filename);
-
-		// Set STDERR to write to a temporary file
-		[$hash, $errorFile] = $this->getTempFileName($source.'errors');
-		$this->tempFiles[$hash] = $errorFile;
-		$command .= ' 2> '.escapeshellarg($errorFile);
-
-		// Start the new pipe reader
-		$pipe = new PipeReader;
-		if (!$pipe->open($command)) {
-			$this->error = $pipe->error;
-			return false;
-		}
-		$this->error = '';
-
-		// Open destination file or start buffer
-		if ($destination) {
-			$handle = fopen($destination, 'wb');
-			$written = 0;
-		} else {
-			$data = '';
-		}
-
-		// Buffer the piped data or save it to file
-		while ($read = $pipe->read(1024, false)) {
-			if ($destination) {
-				$written += fwrite($handle, $read);
-			} else {
-				$data .= $read;
-			}
-		}
-		if ($destination) {
-			fclose($handle);
-		}
-		$pipe->close();
-
-		// Check for errors (only after the pipe is closed)
-		if (($error = @file_get_contents($errorFile)) && strpos($error, 'All OK') === false) {
-			if ($destination) {@unlink($destination);}
-			$this->error = $error;
-			return false;
-		}
-
-		return $destination ? $written : $data;
+		return $this->extractWithClient($filename, $destination, $password, 'p -kb -y -c- -ierr -ip', true);
 	}
 
 	/**
@@ -737,10 +640,12 @@ class RarInfo extends ArchiveReader
 		if (!empty($block['is_dir'])) {
 			$ret['is_dir'] = 1;
 		} elseif (!$quickOpen && !in_array(self::BLOCK_FILE, $this->headersOnly['type'], false)) {
-			$packSize = empty($block['pack_size']) ? $block['data_size'] : $block['pack_size'];
+			$packSize = $block['pack_size'] ?? $block['data_size'] ?? 0;
 			$start = $this->start + $block['offset'] + $block['head_size'];
 			$end   = min($this->end, $start + $packSize - 1);
-			$ret['range'] = "{$start}-{$end}";
+			if ($start <= $end) {
+				$ret['range'] = "{$start}-{$end}";
+			}
 		}
 		if (!empty($block['file_crc'])) {
 			$ret['crc32'] = dechex($block['file_crc']);
@@ -909,10 +814,13 @@ class RarInfo extends ArchiveReader
 		try {
 			$buff = $this->read(min($this->length, $this->maxReadBytes));
 			$this->rewind();
-			if (($pos = strpos($buff, $this->markerBlock)) !== false) {
-				$this->format = self::FMT_RAR15;
-			} elseif (($pos = strpos($buff, $this->markerRar50)) !== false) {
+			$pos = strpos($buff, $this->markerBlock);
+			$rar50 = $this->markerRar50 === null ? false : strpos($buff, $this->markerRar50);
+			if ($rar50 !== false && ($pos === false || $rar50 < $pos)) {
 				$this->format = self::FMT_RAR50;
+				$pos = $rar50;
+			} elseif ($pos !== false) {
+				$this->format = self::FMT_RAR15;
 			}
 			return $this->markerPosition = $pos;
 		} catch (\Exception $e) {
@@ -996,13 +904,11 @@ class RarInfo extends ArchiveReader
 				}
 				break;
 			}
+		}
 
-			// Check for valid blocks
-			if (empty($this->blocks)) {
-				$this->error = 'No valid RAR blocks were found';
-
-				return false;
-			}
+		if (!$this->blocks || (count($this->blocks) === 1 && $this->blocks[0]['head_type'] === self::BLOCK_MARK)) {
+			$this->error = 'No valid RAR blocks were found';
+			return false;
 		}
 
 		// Analysis was successful
@@ -1224,8 +1130,11 @@ class RarInfo extends ArchiveReader
 			$block['data_size'] = $this->getVarInt();
 		}
 
-		// Sanity check header size
-		$block['head_size'] = max(self::HEADER_SIZE, $block['head_size']);
+		$consumed = $this->offset - $block['offset'];
+		if ($block['head_size'] > $this->length - $block['offset']
+			|| $consumed + ($block['extra_size'] ?? 0) > $block['head_size']) {
+			throw new \RangeException('Invalid RAR 5 header or extra area size');
+		}
 
 		// Add offset info for next block (if any)
 		$block['next_offset'] = $block['offset'] + $block['head_size'];
@@ -1306,24 +1215,11 @@ class RarInfo extends ArchiveReader
 			$block['method']    = ($block['comp_info'] >> 7) & 7;
 			$block['host_os']   = $this->getVarInt();
 			$block['name_size'] = $this->getVarInt();
+			$nameEnd = $block['offset'] + $block['head_size'] - ($block['extra_size'] ?? 0);
+			if ($block['name_size'] > $nameEnd - $this->offset) {
+				throw new \RangeException('RAR filename exceeds its header');
+			}
 			$block['file_name'] = $this->read($block['name_size']);
-
-			// Increment the file count
-			if (! $quickOpen && $block['head_type'] === self::R50_BLOCK_FILE) {
-				$this->fileCount++;
-			}
-
-			if (! $quickOpen && $block['head_type'] === self::R50_BLOCK_SERVICE) {
-
-				// Add any archive comments
-				if ($block['file_name'] === self::R50_SERVICE_COMMENT) {
-					$this->comments = $this->read($block['pack_size']);
-
-				// Add the quick open data
-				} elseif ($block['file_name'] === self::R50_SERVICE_QUICKOPEN) {
-					$this->processQuickOpenRecords($block);
-				}
-			}
 		}
 
 		// Continued from previous volume?
@@ -1336,9 +1232,22 @@ class RarInfo extends ArchiveReader
 			$block['split_after'] = true;
 		}
 
-		// Process any extra records
+		$headerEnd = $block['offset'] + $block['head_size'];
 		if ($block['head_flags'] & self::R50_HAS_EXTRA) {
+			$this->seek($headerEnd - $block['extra_size']);
 			$this->processExtraRecords($block);
+		}
+
+		if (!$quickOpen && $block['head_type'] === self::R50_BLOCK_FILE) {
+			$this->fileCount++;
+		}
+		if (!$quickOpen && $block['head_type'] === self::R50_BLOCK_SERVICE) {
+			$this->seek($headerEnd);
+			if ($block['file_name'] === self::R50_SERVICE_COMMENT) {
+				$this->comments = $this->read($block['pack_size']);
+			} elseif ($block['file_name'] === self::R50_SERVICE_QUICKOPEN) {
+				$this->processQuickOpenRecords($block);
+			}
 		}
 	}
 
@@ -1366,8 +1275,15 @@ class RarInfo extends ArchiveReader
 			$cache['data_size']    = $this->getVarInt();
 			$cache['next']         = $this->offset + $cache['data_size'];
 
+			if ($cache['next'] > $end || $cache['data_size'] < self::HEADER_SIZE) {
+				throw new \RangeException('Invalid Quick Open record length');
+			}
+
 			// Process the cached header data
 			$data = $this->getNextBlockR50();
+			if ($data['head_size'] > $cache['data_size']) {
+				throw new \RangeException('Quick Open header exceeds its record');
+			}
 			$this->processBlockR50($data, true);
 			$cache['data'] = $data;
 
@@ -1402,6 +1318,10 @@ class RarInfo extends ArchiveReader
 				'next'   => $this->offset + $size,
 				'type'   => $this->getVarInt(),
 			];
+
+			if ($rec['next'] > $end || $rec['next'] < $this->offset) {
+				throw new \RangeException('Invalid RAR extra record size');
+			}
 
 			// Block type: ARCHIVE
 			if ($block['head_type'] === self::R50_BLOCK_MAIN) {
@@ -1523,6 +1443,9 @@ class RarInfo extends ArchiveReader
 				}
 			}
 
+			if ($this->offset > $rec['next']) {
+				throw new \RangeException('RAR extra record exceeded its declared size');
+			}
 			// Add the extra record
 			$block['extra'][] = $rec;
 			if ($this->offset !== $rec['next']) {
@@ -1539,7 +1462,7 @@ class RarInfo extends ArchiveReader
 	 * flag (where 0 = end of the sequence), the remaining 7 bits are the value.
 	 * The maximum value is an unsigned 64-bit integer in a 10-byte sequence.
 	 *
-	 * @return  integer|float  the variable length value, or zero on under/overflow
+	 * @return  integer|float  the variable length value
 	 * @throws \InvalidArgumentException
 	 * @throws \RangeException
 	 */
@@ -1550,6 +1473,9 @@ class RarInfo extends ArchiveReader
 
 		while ($this->offset < $this->length && $count <= 10) {
 			$byte = ord($this->read(1));
+			if ($count === 10 && $byte > 1) {
+				throw new \RangeException('RAR integer overflow');
+			}
 			if ($count < 5) {
 				$low  += ($byte & 0x7f) << $shift;
 			} elseif ($count === 5) {
@@ -1568,7 +1494,7 @@ class RarInfo extends ArchiveReader
 			$count++;
 		}
 
-		return 0;
+		throw new \RangeException('Incomplete RAR integer');
 	}
 
 	/**

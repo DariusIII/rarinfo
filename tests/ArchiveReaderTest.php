@@ -221,28 +221,28 @@ class ArchiveReaderTest extends TestCase
 		$range = [-1, -2];
 		$regex = '/Start.*end.*positive/';
 		$this->assertFalse($archive->setData($data, false, $range));
-		$this->assertRegExp($regex, $archive->error);
+		$this->assertSame(1, preg_match($regex, $archive->error), $archive->error);
 		$this->assertEmpty($archive->data);
 		$this->assertFalse($archive->open($this->testFile, false, $range));
-		$this->assertRegExp($regex, $archive->error);
+		$this->assertSame(1, preg_match($regex, $archive->error), $archive->error);
 		$this->assertNull($archive->handle);
 
 		$range = [1.5, 3];
 		$regex = '/Start.*end.*integer/';
 		$this->assertFalse($archive->setData($data, false, $range));
-		$this->assertRegExp($regex, $archive->error);
+		$this->assertSame(1, preg_match($regex, $archive->error), $archive->error);
 		$this->assertEmpty($archive->data);
 		$this->assertFalse($archive->open($this->testFile, false, $range));
-		$this->assertRegExp($regex, $archive->error);
+		$this->assertSame(1, preg_match($regex, $archive->error), $archive->error);
 		$this->assertNull($archive->handle);
 
 		$range = [2, 1];
 		$regex = '/End.*must be higher than start/';
 		$this->assertFalse($archive->setData($data, false, $range));
-		$this->assertRegExp($regex, $archive->error);
+		$this->assertSame(1, preg_match($regex, $archive->error), $archive->error);
 		$this->assertEmpty($archive->data);
 		$this->assertFalse($archive->open($this->testFile, false, $range));
-		$this->assertRegExp($regex, $archive->error);
+		$this->assertSame(1, preg_match($regex, $archive->error), $archive->error);
 		$this->assertNull($archive->handle);
 
 		// Setting data
@@ -251,18 +251,18 @@ class ArchiveReaderTest extends TestCase
 		$range = [1, 105];
 		$regex = '/range.*is invalid/';
 		$this->assertFalse($archive->setData($data, false, $range));
-		$this->assertRegExp($regex, $archive->error);
+		$this->assertSame(1, preg_match($regex, $archive->error), $archive->error);
 		$this->assertEmpty($archive->data);
 
 		$range = [101, 105];
 		$this->assertFalse($archive->setData($data, false, $range));
-		$this->assertRegExp($regex, $archive->error);
+		$this->assertSame(1, preg_match($regex, $archive->error), $archive->error);
 		$this->assertEmpty($archive->data);
 
 		// Opening file
 		$range = [0, filesize($this->testFile)];
 		$this->assertFalse($archive->open($this->testFile, false, $range));
-		$this->assertRegExp($regex, $archive->error);
+		$this->assertSame(1, preg_match($regex, $archive->error), $archive->error);
 		$this->assertNull($archive->handle);
 	}
 
@@ -293,7 +293,7 @@ class ArchiveReaderTest extends TestCase
 		// Out of bounds
 		$archive->open($file);
 		$archive->getRange([0, filesize($file)]);
-		$this->assertRegExp('/range.*is invalid/', $archive->error);
+		$this->assertStringContainsString('is invalid', $archive->error);
 	}
 
 	/**
@@ -316,7 +316,7 @@ class ArchiveReaderTest extends TestCase
 		$this->assertFileExists($temp);
 		$this->assertSame(strlen($data), filesize($temp));
 		unset($archive);
-		$this->assertFileNotExists($temp);
+		$this->assertFalse(file_exists($temp));
 	}
 
 	/**
@@ -362,6 +362,48 @@ class ArchiveReaderTest extends TestCase
 			]
 			],
 		];
+	}
+
+	public function testRangesRestorePositionsAndRespectByteZero(): void
+	{
+		$reader = new TestArchiveReader;
+		$data = file_get_contents($this->testFile);
+		foreach (['open' => $this->testFile, 'setData' => $data] as $method => $source) {
+			$this->assertTrue($reader->$method($source, false, [0, 0]));
+			$this->assertSame(1, $reader->length);
+			$this->assertTrue($reader->$method($source, false, [3, 10]));
+			$reader->seek(2);
+			$this->assertSame($data[0], $reader->getRange(['0', '0']));
+			$this->assertSame(5, $reader->tell());
+			$this->assertFalse($reader->saveRange([0, 1], $this->fixturesDir));
+			$this->assertSame(5, $reader->tell());
+			$this->assertSame($data[5], $reader->read(1));
+			foreach ([[0, 1.5], ['bad', 1], [true, 2], ['1e2', 200]] as $range) {
+				$this->assertFalse($reader->$method($source, false, $range));
+			}
+		}
+	}
+
+	public function testTemporaryFilesArePrivateAndIndependent(): void
+	{
+		$prefix = str_repeat('a', 16384);
+		$a = new TestArchiveReader;
+		$b = new TestArchiveReader;
+		$a->setData($prefix.'a');
+		$b->setData($prefix.'b');
+		$first = $a->createTempDataFile();
+		$second = $b->createTempDataFile();
+		$this->assertNotSame($first, $second);
+		$this->assertSame($first, $a->createTempDataFile());
+		if (DIRECTORY_SEPARATOR === '/') {
+			$this->assertSame(0, fileperms($first) & 0077);
+		}
+		$a->setData('0');
+		$this->assertFalse(file_exists($first));
+		$this->assertSame($prefix.'b', file_get_contents($second));
+		$this->assertSame('0', $a->getRange([0, 0]));
+		unset($b);
+		$this->assertFalse(file_exists($second));
 	}
 
 } // End ArchiveReaderTest
@@ -419,9 +461,14 @@ class TestArchiveReader extends ArchiveReader
 		return parent::tell();
 	}
 
-	public function getRange(array $range): string
+	public function getRange(array $range)
 	{
 		return parent::getRange($range);
+	}
+
+	public function saveRange(array $range, $destination)
+	{
+		return parent::saveRange($range, $destination);
 	}
 
 	public function createTempDataFile(): string

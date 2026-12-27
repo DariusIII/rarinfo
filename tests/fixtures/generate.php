@@ -4,7 +4,7 @@
  * and again after each update with the -r option to regenerate.
  *
  * Command options:
- *  -t <type>  The type of fixture to generate: rar, srr, par2, zip (default is all)
+ *  -t <type>  The type of fixture to generate: rar, srr, par2, zip, szip (default is all)
  *  -r         Regenerate existing fixture files (default is to create only missing ones)
  *  -p         Run in pretend mode, output debug info without making changes
  */
@@ -13,6 +13,8 @@ use dariusiii\rarinfo\RarInfo;
 use dariusiii\rarinfo\SrrInfo;
 use dariusiii\rarinfo\SzipInfo;
 use dariusiii\rarinfo\ZipInfo;
+
+require dirname(__DIR__, 2).'/vendor/autoload.php';
 
 error_reporting(E_ALL);
 ini_set('display_startup_errors', 'on');
@@ -40,6 +42,8 @@ function makeRarFixtures($pretend=false, $refresh=true)
 {
 	$rar = new RarInfo;
 	foreach(glob(dirname(__FILE__).'/rar/*.rar') as $rarfile) {
+		// Deliberately invalid input has no block snapshot.
+		if (basename($rarfile) === 'rar_notrar.rar') {continue;}
 		$fname = pathinfo($rarfile, PATHINFO_BASENAME).'.blocks';
 		$file  = dirname(__FILE__)."/rar/$fname";
 		if (!$refresh && file_exists($file)) {continue;}

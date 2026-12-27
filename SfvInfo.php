@@ -79,7 +79,7 @@ class SfvInfo extends ArchiveReader
 		if ($basenames) {
 			$ret = [];
 			foreach ($this->fileList as $item) {
-				$item['name'] = pathinfo($item['name'], PATHINFO_BASENAME);
+				$item['name'] = basename(str_replace('\\', '/', $item['name']));
 				$ret[] = $item;
 			}
 			return $ret;

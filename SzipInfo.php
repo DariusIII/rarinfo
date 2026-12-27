@@ -303,19 +303,7 @@ class SzipInfo extends ArchiveReader
 	 */
 	public function getFileData($filename)
 	{
-		// Check that headers are stored and data source is available
-		if (empty($this->headers) || ($this->data === '' && $this->handle === null)) {
-			return false;
-		}
-
-		// Get the absolute start/end positions
-		if (!($info = $this->getFileInfo($filename)) || empty($info['range'])) {
-			$this->error = "Could not find file info for: ({$filename})";
-			return false;
-		}
-		$this->error = '';
-
-		return $this->getRange(explode('-', $info['range']));
+		return $this->readFileEntry($filename);
 	}
 
 	/**
@@ -332,19 +320,7 @@ class SzipInfo extends ArchiveReader
 	 */
 	public function saveFileData($filename, $destination)
 	{
-		// Check that headers are stored and data source is available
-		if (empty($this->headers) || ($this->data === '' && $this->handle === null)) {
-			return false;
-		}
-
-		// Get the absolute start/end positions
-		if (!($info = $this->getFileInfo($filename)) || empty($info['range'])) {
-			$this->error = "Could not find file info for: ({$filename})";
-			return false;
-		}
-		$this->error = '';
-
-		return $this->saveRange(explode('-', $info['range']), $destination);
+		return $this->readFileEntry($filename, $destination);
 	}
 
 	/**
@@ -388,73 +364,7 @@ class SzipInfo extends ArchiveReader
 	 */
 	public function extractFile(string $filename, ?string $destination = null, ?string $password = null)
 	{
-		if (!$this->externalClient || (!$this->file && !$this->data)) {
-			$this->error = 'An external client and valid data source are needed';
-			return false;
-		}
-
-		// Check that the file is extractable
-		if (!($info = $this->getFileInfo($filename))) {
-			$this->error = "Could not find file info for: ({$filename})";
-			return false;
-		}
-		if ($password === null && !empty($info['pass'])) {
-			$this->error = "The file is passworded: ({$filename})";
-			return false;
-		}
-
-		// Set the data file source
-		$source = $this->file ? : $this->createTempDataFile();
-
-		// Set the external command
-		$pass = $password ? '-p'.escapeshellarg($password) : '';
-		$command = '"'.$this->externalClient.'"'
-			." e -so -bd -y -t7z {$pass} -- "
-			.escapeshellarg($source).' '.escapeshellarg($filename);
-
-		// Set STDERR to write to a temporary file
-		[$hash, $errorFile] = $this->getTempFileName($source.'errors');
-		$this->tempFiles[$hash] = $errorFile;
-		$command .= ' 2> '.escapeshellarg($errorFile);
-
-		// Start the new pipe reader
-		$pipe = new PipeReader;
-		if (!$pipe->open($command)) {
-			$this->error = $pipe->error;
-			return false;
-		}
-		$this->error = '';
-
-		// Open destination file or start buffer
-		if ($destination) {
-			$handle = fopen($destination, 'wb');
-			$written = 0;
-		} else {
-			$data = '';
-		}
-		// Buffer the piped data or save it to file
-		while ($read = $pipe->read(1024, false)) {
-			if ($destination) {
-				$written += fwrite($handle, $read);
-			} else {
-				$data .= $read;
-			}
-		}
-		if ($destination) {
-			fclose($handle);
-		}
-		$pipe->close();
-
-		// Check for errors (only after the pipe is closed)
-		if (($error = @file_get_contents($errorFile)) && strpos($error, 'Everything is Ok') === false) {
-			if ($destination) {
-				@unlink($destination);
-			}
-			$this->error = $error;
-			return false;
-		}
-
-		return $destination ? $written : $data;
+		return $this->extractWithClient($filename, $destination, $password, 'e -so -bd -y -t7z', false);
 	}
 
 	/**
@@ -525,6 +435,10 @@ class SzipInfo extends ArchiveReader
 			// Unpack the Start header
 			$this->seek($startPos + strlen(self::MARKER_SIGNATURE));
 			$header = $this->readStartHeader();
+			if ($header === false) {
+				$this->error = 'Incomplete 7z start header';
+				return false;
+			}
 			$this->headers[] = $header;
 
 			// Go to the next header if available
@@ -546,7 +460,7 @@ class SzipInfo extends ArchiveReader
 
 				// Get the next header
 				if (($header = $this->readNextHeader()) === false) {
-					break;
+					return false;
 				}
 
 				// Add the current header to the list
@@ -567,12 +481,12 @@ class SzipInfo extends ArchiveReader
 
 				// No more readable data, or read error
 			} catch (\Exception $e) {
-				if ($this->error) {
-					$this->close();
-
-					return false;
+				if ($this->isFragment && !empty($this->headers) && !$this->error) {
+					break;
 				}
-				break;
+				$this->error = $this->error ?: $e->getMessage();
+				$this->close();
+				return false;
 			}
 		}
 
@@ -623,6 +537,7 @@ class SzipInfo extends ArchiveReader
 
 				// Verify the Header or Encoded Header data
 				if (($header = $this->readNextHeader()) && $this->sanityCheckStreamsInfo($header)) {
+					$this->error = '';
 					return $this->markerPosition = $offset;
 				}
 
@@ -760,7 +675,7 @@ class SzipInfo extends ArchiveReader
 	protected function processPackInfo(&$header): bool
 	{
 		$header['pack_offset'] = $this->readNumber();
-		$header['num_streams'] = $this->readNumber();
+		$header['num_streams'] = $this->readCount();
 		$header['is_solid'] = (int) ($header['num_streams'] === 1);
 		$nid = ord($this->read(1));
 
@@ -806,7 +721,7 @@ class SzipInfo extends ArchiveReader
 			$this->error = "Expecting PROPERTY_FOLDER but found: {$nid} at: ".($this->offset - 1);
 			return false;
 		}
-		$header['num_folders'] = $this->readNumber();
+		$header['num_folders'] = $this->readCount();
 		if (!$this->checkExternal()) {
 			return false;
 		}
@@ -861,7 +776,7 @@ class SzipInfo extends ArchiveReader
 			$folder = [
 				'is_encrypted'  => 0,
 				'is_compressed' => 0,
-				'num_coders'    => $this->readNumber(),
+				'num_coders'    => $this->readCount(),
 			];
 			$totalInStreams = $totalOutStreams = 0;
 
@@ -876,8 +791,8 @@ class SzipInfo extends ArchiveReader
 
 				// In/out streams
 				$coder += self::unpack('H*method', $this->read($codecSize));
-				$coder['num_in_streams'] = $isComplex ? $this->readNumber() : 1;
-				$coder['num_out_streams'] = $isComplex ? $this->readNumber() : 1;
+				$coder['num_in_streams'] = $isComplex ? $this->readCount() : 1;
+				$coder['num_out_streams'] = $isComplex ? $this->readCount() : 1;
 				$totalInStreams  += $coder['num_in_streams'];
 				$totalOutStreams += $coder['num_out_streams'];
 
@@ -898,6 +813,9 @@ class SzipInfo extends ArchiveReader
 				} elseif ($coder['method'] !== self::METHOD_COPY) {
 					$folder['is_compressed'] = 1;
 				}
+			}
+			if (!$totalOutStreams || $totalOutStreams > $this->length - $this->offset || $totalInStreams < $totalOutStreams) {
+				throw new \RangeException('Invalid 7z coder stream counts');
 			}
 			$folder['total_out_streams'] = $totalOutStreams;
 			$folder['total_in_streams']  = $totalInStreams;
@@ -956,7 +874,7 @@ class SzipInfo extends ArchiveReader
 		if ($nid === self::PROPERTY_NUM_UNPACK_STREAM) {
 			$subs['num_unpack_streams'] = [];
 			for ($i = 0; $i < $header['num_folders']; $i++) {
-				$subs['num_unpack_streams'][] = $this->readNumber();
+				$subs['num_unpack_streams'][] = $this->readCount();
 			}
 			$nid = ord($this->read(1));
 		} else {
@@ -989,6 +907,9 @@ class SzipInfo extends ArchiveReader
 				$numDigests += $numStreams;
 			}
 			$numDigestsTotal += $numStreams;
+			if ($numDigestsTotal > $this->length) {
+				throw new \RangeException('Invalid 7z substream count');
+			}
 		}
 		if ($nid === self::PROPERTY_CRC) {
 			$subs['digests_defined'] = [];
@@ -1029,11 +950,9 @@ class SzipInfo extends ArchiveReader
 	protected function processFilesInfo(&$header)
 	{
 		// Start the file list
-		$header['num_files'] = $this->fileCount = $this->readNumber();
-		$header['files'] = [];
-		for ($i = 0; $i < $header['num_files']; $i++) {
-			$header['files'][$i]['has_stream'] = 1;
-		}
+		// Empty entries can be represented by a single bit.
+		$header['num_files'] = $this->readCount(8);
+		$header['files'] = array_fill(0, $header['num_files'], ['has_stream' => 1]);
 		$numEmptyStreams = 0;
 
 		// Read the file info properties
@@ -1051,6 +970,11 @@ class SzipInfo extends ArchiveReader
 			}
 			$size = $this->readNumber();
 
+			if ($size > $this->length - $this->offset) {
+				throw new \RangeException('7z file property exceeds available data');
+			}
+			$propertyEnd = $this->offset + $size;
+
 			// File names
 			if ($type === self::PROPERTY_NAME) {
 				if (!$this->checkExternal()) {
@@ -1058,13 +982,16 @@ class SzipInfo extends ArchiveReader
 				}
 				foreach ($header['files'] as &$file) {
 					$name = '';
-					while ($this->offset < $this->length) {
+					while ($this->offset + 2 <= $propertyEnd) {
 						$data = $this->read(2);
 						if ($data === "\x00\x00") {
 							$file['file_name'] = @iconv('UTF-16LE', 'UTF-8//IGNORE//TRANSLIT', $name);
 							break;
 						}
 						$name .= $data;
+					}
+					if (!isset($file['file_name'])) {
+						throw new \RangeException('Incomplete 7z filename');
 					}
 				}
 
@@ -1131,7 +1058,10 @@ class SzipInfo extends ArchiveReader
 
 			// Skip unknowns
 			else {
-				$this->read($size);
+				$this->seek($propertyEnd);
+			}
+			if ($this->offset !== $propertyEnd) {
+				throw new \RangeException('Invalid 7z file property length');
 			}
 		}
 
@@ -1152,6 +1082,7 @@ class SzipInfo extends ArchiveReader
 		unset($file);
 
 		// End Files Info
+		$this->fileCount = $header['num_files'];
 		$header['next_offset'] = $this->offset;
 		return $header;
 	}
@@ -1293,7 +1224,17 @@ class SzipInfo extends ArchiveReader
 			$mask >>= 1;
 		}
 
-		return 0;
+		return self::int64($low, $high);
+	}
+
+	/** Bound count-driven loops and allocations by the bytes left in the header. */
+	private function readCount(int $perByte = 1): int
+	{
+		$count = $this->readNumber();
+		if (!is_int($count) || $count < 0 || $count > ($this->length - $this->offset) * $perByte) {
+			throw new \RangeException('Invalid 7z entry count');
+		}
+		return $count;
 	}
 
 	/**
@@ -1316,7 +1257,7 @@ class SzipInfo extends ArchiveReader
 		}
 		$result = [];
 		$byte = $mask = 0;
-		foreach ($result as $i => $iValue) {
+		for ($i = 0; $i < $count; $i++) {
 			if ($mask === 0) {
 				$byte = ord($this->read(1));
 				$mask = 0x80;
@@ -1601,13 +1542,13 @@ class SzipInfo extends ArchiveReader
 		$start .= $startData;                                      // remainder
 
 		// Save the dummy to a temporary file
-		[$hash, $temp] = $this->getTempFileName($data);
-		$this->tempFiles[$hash] = $temp;
-		file_put_contents($temp, $start.$data.$head);
+		$temp = $this->writeTempFile($start.$data.$head);
 		unset($start, $data, $head);
 
 		// Extract the header info with a new instance
-		$szip = new self($temp, true);
+		$szip = new self;
+		$szip->setMaxReadBytes($this->maxReadBytes);
+		$szip->open($temp, true);
 		$szip->externalClient = $this->externalClient;
 		if (($data = $szip->extractFile('header.txt', null, $this->password))
 		  && $szip->setData($data, true)

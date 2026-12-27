@@ -316,19 +316,7 @@ class ZipInfo extends ArchiveReader
 	 */
 	public function getFileData($filename)
 	{
-		// Check that records are stored and data source is available
-		if (empty($this->records) || ($this->data === '' && $this->handle === null)) {
-			return false;
-		}
-
-		// Get the absolute start/end positions
-		if (!($info = $this->getFileInfo($filename)) || empty($info['range'])) {
-			$this->error = "Could not find file info for: ({$filename})";
-			return false;
-		}
-		$this->error = '';
-
-		return $this->getRange(explode('-', $info['range']));
+		return $this->readFileEntry($filename);
 	}
 
 	/**
@@ -345,19 +333,7 @@ class ZipInfo extends ArchiveReader
 	 */
 	public function saveFileData($filename, $destination)
 	{
-		// Check that records are stored and data source is available
-		if (empty($this->records) || ($this->data === '' && $this->handle === null)) {
-			return false;
-		}
-
-		// Get the absolute start/end positions
-		if (!($info = $this->getFileInfo($filename)) || empty($info['range'])) {
-			$this->error = "Could not find file info for: ({$filename})";
-			return false;
-		}
-		$this->error = '';
-
-		return $this->saveRange(explode('-', $info['range']), $destination);
+		return $this->readFileEntry($filename, $destination);
 	}
 
 	/**
@@ -390,74 +366,7 @@ class ZipInfo extends ArchiveReader
 	 */
 	public function extractFile(string $filename, ?string $destination = null, ?string $password = null)
 	{
-		if (!$this->externalClient || (!$this->file && !$this->data)) {
-			$this->error = 'An external client and valid data source are needed';
-			return false;
-		}
-
-		// Check that the file is extractable
-		if (!($info = $this->getFileInfo($filename))) {
-			$this->error = "Could not find file info for: ({$filename})";
-			return false;
-		}
-		if ($password === null && !empty($info['pass'])) {
-			$this->error = "The file is passworded: ({$filename})";
-			return false;
-		}
-
-		// Set the data file source
-		$source = $this->file ? : $this->createTempDataFile();
-
-		// Set the external command
-		$pass = $password ? '-p'.escapeshellarg($password) : '';
-		$command = '"'.$this->externalClient.'"'
-			." e -so -bd -y -tzip {$pass} -- "
-			.escapeshellarg($source).' '.escapeshellarg($filename);
-
-		// Set STDERR to write to a temporary file
-		[$hash, $errorFile] = $this->getTempFileName($source.'errors');
-		$this->tempFiles[$hash] = $errorFile;
-		$command .= ' 2> '.escapeshellarg($errorFile);
-
-		// Start the new pipe reader
-		$pipe = new PipeReader;
-		if (!$pipe->open($command)) {
-			$this->error = $pipe->error;
-			return false;
-		}
-		$this->error = '';
-
-		// Open destination file or start buffer
-		if ($destination) {
-			$handle = fopen($destination, 'wb');
-			$written = 0;
-		} else {
-			$data = '';
-		}
-
-		// Buffer the piped data or save it to file
-		while ($read = $pipe->read(1024, false)) {
-			if ($destination) {
-				$written += fwrite($handle, $read);
-			} else {
-				$data .= $read;
-			}
-		}
-		if ($destination) {
-			fclose($handle);
-		}
-		$pipe->close();
-
-		// Check for errors (only after the pipe is closed)
-		if (($error = @file_get_contents($errorFile)) && strpos($error, 'Everything is Ok') === false) {
-			if ($destination) {
-				@unlink($destination);
-			}
-			$this->error = $error;
-			return false;
-		}
-
-		return $destination ? $written : $data;
+		return $this->extractWithClient($filename, $destination, $password, 'e -so -bd -y -tzip', false);
 	}
 
 	/**
@@ -492,8 +401,10 @@ class ZipInfo extends ArchiveReader
 			$ret['is_dir'] = 1;
 		} elseif ($record['type'] === self::RECORD_LOCAL_FILE) {
 			$start = $this->start + $record['offset'] + 30 + $record['file_name_length'] + $record['extra_length'];
-			$end   = min($this->end, $start + $record['uncompressed_size'] - 1);
-			$ret['range'] = "{$start}-{$end}";
+			$end   = min($this->end, $start + $record['compressed_size'] - 1);
+			if ($start <= $end) {
+				$ret['range'] = "{$start}-{$end}";
+			}
 		}
 		if (!empty($record['crc32'])) {
 			$ret['crc32'] = dechex($record['crc32']);
@@ -750,7 +661,7 @@ class ZipInfo extends ArchiveReader
 			}
 
 			// Is this a directory entry? (quick check)
-			if ($record['file_name'][$record['file_name_length'] - 1] === '/') {
+			if (substr($record['file_name'], -1) === '/') {
 				$record['is_dir'] = true;
 			}
 
@@ -775,9 +686,17 @@ class ZipInfo extends ArchiveReader
 		$end = $this->offset + $record['extra_length'];
 		while ($this->offset < $end)
 		{
+			if ($end > $this->length || $end - $this->offset < 4) {
+				throw new \RangeException('Incomplete ZIP extra field');
+			}
 			$field = ['type_name' => ''];
 			$field += self::unpack(self::FORMAT_EXTRA_FIELD, $this->read(4));
 			$field['type_name'] = $this->extraFieldNames[$field['headerID']] ?? 'Unknown';
+
+			$fieldEnd = $this->offset + $field['data_size'];
+			if ($fieldEnd > $end) {
+				throw new \RangeException('ZIP extra field exceeds its record');
+			}
 
 			// Field: ZIP64 format
 			if ($field['headerID'] === self::EXTRA_ZIP64) {
@@ -800,16 +719,10 @@ class ZipInfo extends ArchiveReader
 					$record['disk_start'] = $field['disk_start'];
 				}
 			}
-
-			// Field: UNIXTIME
-			elseif ($field['headerID'] === self::EXTRA_UNIXTIME) {
-				// Probably could do something with this
-				$this->read($field['data_size']);
-
-			// Default: skip field
-			} else {
-				$this->read($field['data_size']);
+			if ($this->offset > $fieldEnd) {
+				throw new \RangeException('ZIP64 values exceed their extra field');
 			}
+			$this->seek($fieldEnd);
 
 			// Add the extra field info to the record
 			$field['end_offset'] = $this->offset;

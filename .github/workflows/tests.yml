@@ -1,0 +1,37 @@
+name: Archive readers
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  phpunit:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['7.2', '7.3', '7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5', '8.6']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: iconv, mbstring, dom, xmlwriter
+          coverage: none
+          tools: composer, phpunit:${{ matrix.php == '7.2' && '8.5' || '9.6' }}
+      - name: Prepare autoloading and fixture snapshots
+        run: |
+          composer dump-autoload --no-dev
+          php tests/fixtures/generate.php
+      - name: Run core tests
+        run: phpunit --bootstrap vendor/autoload.php --exclude-group external --fail-on-warning
+      - name: Run external extraction tests
+        if: matrix.php == '8.5'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unrar 7zip
+          export RARINFO_UNRAR="$(command -v unrar)"
+          export RARINFO_7Z="$(command -v 7zz || command -v 7z)"
+          test -x "$RARINFO_UNRAR" && test -x "$RARINFO_7Z" || exit 1
+          phpunit --bootstrap vendor/autoload.php --group external --fail-on-warning --fail-on-skipped

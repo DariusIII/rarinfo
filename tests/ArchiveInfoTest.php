@@ -365,7 +365,7 @@ class ArchiveInfoTest extends TestCase
 
 		$source = 'main > rar_in_zip.zip > commented.rar';
 		$rar = $archive->getArchiveFromSource($source);
-		$this->assertInstanceOf('ArchiveInfo', $rar);
+		$this->assertInstanceOf(ArchiveInfo::class, $rar);
 		$this->assertInstanceOf(\dariusiii\rarinfo\RarInfo::class, $rar->getReader());
 		$this->assertSame(1, $rar->fileCount);
 
@@ -533,7 +533,7 @@ class ArchiveInfoTest extends TestCase
 
 		// Method chaining
 		$rar2 = $rar->getArchive('embedded_1_rar.rar');
-		$this->assertInstanceof('ArchiveInfo', $rar2);
+		$this->assertInstanceof(ArchiveInfo::class, $rar2);
 		$files = $rar2->getArchive('store_method.rar')->getFileList();
 		$this->assertCount(1, $files);
 		$this->assertSame('tese.txt', $files[0]['name']);
@@ -543,9 +543,9 @@ class ArchiveInfoTest extends TestCase
 		$archives = $rar->getArchiveList();
 		$this->assertCount(3, $archives);
 		$this->assertArrayHasKey('embedded_1_rar.rar', $archives);
-		$this->assertInstanceof('ArchiveInfo', $archives['embedded_1_rar.rar']);
+		$this->assertInstanceof(ArchiveInfo::class, $archives['embedded_1_rar.rar']);
 		$archives = $rar->getArchiveList(true);
-		$this->assertNotInstanceof('ArchiveInfo', $archives['embedded_1_rar.rar']);
+		$this->assertNotInstanceof(ArchiveInfo::class, $archives['embedded_1_rar.rar']);
 		$this->assertArrayHasKey('archives', $archives['embedded_1_rar.rar']);
 		unset($archives);
 
@@ -748,6 +748,9 @@ class ArchiveInfoTest extends TestCase
 	 */
 	protected function getUnrarPath()
 	{
+		if ($path = getenv('RARINFO_UNRAR')) {
+			return $path;
+		}
 		$unrar = DIRECTORY_SEPARATOR === '\\'
 			? dirname(__FILE__).'\bin\unrar\UnRAR.exe'
 			: dirname(__FILE__).'/bin/unrar/unrar';
@@ -872,6 +875,9 @@ class ArchiveInfoTest extends TestCase
 	 */
 	protected function get7zPath()
 	{
+		if ($path = getenv('RARINFO_7Z')) {
+			return $path;
+		}
 		$bin = DIRECTORY_SEPARATOR === '\\'
 			? dirname(__FILE__).'\bin\7z\7za.exe'
 			: dirname(__FILE__).'/bin/7z/7za';
@@ -1029,10 +1035,102 @@ class ArchiveInfoTest extends TestCase
 		$this->assertArrayHasKey('error', $summary['archives']['zip_comp_in_rar.rar']['archives']['pecl_test.zip']);
 	}
 
+	public function testInvalidSourcesAndUnsupportedInput(): void
+	{
+		$archive = new ArchiveInfo;
+		$this->assertFalse($archive->open($this->fixturesDir.'/misc/foo.txt'));
+		$this->assertSame([], $archive->getFileList());
+		foreach (['rar/commented.rar', 'rar/rar50_quickopen.rar', 'srr/added_empty_file.srr'] as $file) {
+			$prefix = file_get_contents($this->fixturesDir.'/'.$file, false, null, 0, 10);
+			$this->assertFalse($archive->setData($prefix), $file);
+			$this->assertSame(ArchiveInfo::TYPE_NONE, $archive->type);
+		}
+		$this->assertFalse($archive->getArchiveFromSource('main'));
+		$this->assertTrue($archive->open($this->fixturesDir.'/misc/rar_in_zip.zip'));
+		foreach (['', 'missing', 'main > ', 'main > missing.rar', [], [false], null] as $source) {
+			$this->assertFalse($archive->getArchiveFromSource($source));
+		}
+		$child = $archive->getArchiveFromSource(['main', 'commented.rar']);
+		$this->assertSame('file content', $child->getFileData('file.txt'));
+		$this->assertSame($child, $archive->getArchiveFromSource('commented.rar'));
+	}
+
+	public function testReaderLimitsApplyToFacadeAndEmbeddedReaders(): void
+	{
+		$archive = new ArchiveInfo;
+		$archive->setMaxFilenameLength(4);
+		$archive->open($this->fixturesDir.'/rar/commented.rar');
+		$this->assertSame('file', $archive->getFileList()[0]['name']);
+		$archive->setMaxFilenameLength(256);
+		$this->assertSame('file.txt', $archive->getFileList()[0]['name']);
+
+		$data = file_get_contents($this->fixturesDir.'/rar/rar50_embedded_rar15.rar');
+		$archive->setMaxReadBytes(strlen($data));
+		$this->assertTrue($archive->setData($data));
+		$this->assertSame(RarInfo::FMT_RAR50, $archive->format);
+		$this->assertSame(0, $archive->findMarker());
+		$child = $archive->getArchive('encrypted_only_files.rar');
+		$this->assertSame(RarInfo::FMT_RAR15, $child->format);
+
+		$archive->setMaxFilenameLength(7);
+		$this->assertSame('encfile', $archive->getArchive('encrypt')->getFileList()[0]['name']);
+	}
+
+	public function testDirectLookupPreservesRecursiveOrderAndEmptyCache(): void
+	{
+		$archive = new ArchiveInfo;
+		$archive->setReaders([ArchiveInfo::TYPE_RAR => CountingRarInfo::class]);
+		$archive->open($this->fixturesDir.'/rar/commented.rar');
+		$this->assertFalse($archive->containsArchive());
+		$this->assertFalse($archive->containsArchive());
+		$this->assertSame(1, $archive->getReader()->listCalls);
+
+		$archive->open($this->fixturesDir.'/rar/embedded_rars.rar');
+		$this->assertSame('file content', $archive->getFileData('file.txt', 'commented.rar'));
+		$this->assertSame(1, $archive->getReader()->listCalls);
+		$this->assertSame(['embedded_1_rar.rar', 'commented.rar', 'compressed_rar.rar'], array_keys($archive->getArchiveList()));
+	}
+
+	/** @group external */
+	public function testRawDataFromExtractedChildAndClientConfiguration(): void
+	{
+		if (!($unrar = $this->getUnrarPath()) || !($sevenZip = $this->get7zPath())) {
+			$this->markTestSkipped();
+		}
+		$archive = new ArchiveInfo;
+		$archive->setExternalClients([ArchiveInfo::TYPE_RAR => $unrar, ArchiveInfo::TYPE_SZIP => $sevenZip]);
+		$this->assertTrue($archive->open($this->fixturesDir.'/szip/store_method_enc_headers.7z'));
+		$this->assertCount(2, $archive->getFileList());
+		$this->assertTrue($archive->open($this->fixturesDir.'/misc/zip_comp_in_rar.rar'));
+		$source = 'main > pecl_test.zip';
+		$this->assertSame("bar\n", $archive->getFileData('bar', $source));
+		$dest = tempnam(sys_get_temp_dir(), 'out');
+		try {
+			$this->assertSame(4, $archive->saveFileData('bar', $dest, $source));
+			$this->assertSame("bar\n", file_get_contents($dest));
+		} finally {
+			unlink($dest);
+		}
+		$archive->setExternalClients([]);
+		$this->assertFalse($archive->canExtract());
+		$this->assertFalse($archive->getFileData('bar', $source));
+	}
+
 } // End ArchiveInfoTest
 
 class TestRarInfo extends RarInfo
 {
 	// Made public for test convenience
 	public $externalClient = 'does_not_exist.exe';
+}
+
+class CountingRarInfo extends RarInfo
+{
+	public $listCalls = 0;
+
+	public function getFileList($skipDirs = false): array
+	{
+		$this->listCalls++;
+		return parent::getFileList($skipDirs);
+	}
 }

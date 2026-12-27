@@ -178,7 +178,6 @@ abstract class ArchiveReader
 		if (!mkdir($dir, 0777, true) && !is_dir($dir)) {
 			throw new \RuntimeException(sprintf('Directory "%s" was not created', $dir));
 		}
-		chmod($dir, 0777);
 
 		return true;
 	}
@@ -281,7 +280,11 @@ abstract class ArchiveReader
 
 		$this->file = $archive;
 		$this->fileSize = self::getFileSize($archive);
-		if (!$this->end) {
+		if (!$this->fileSize) {
+			$this->error = 'Empty or unreadable archive file';
+			return false;
+		}
+		if (!isset($range[1])) {
 			$this->end = $this->fileSize - 1;
 		}
 		if (!$this->checkRange()) {
@@ -289,7 +292,12 @@ abstract class ArchiveReader
 		}
 
 		// Open the file handle
-		$this->handle = fopen($archive, 'rb');
+		$this->handle = @fopen($archive, 'rb');
+		if (!$this->handle) {
+			$this->handle = null;
+			$this->error = "Could not open archive ($archive)";
+			return false;
+		}
 		$this->rewind();
 
 		return $this->analyze();
@@ -325,7 +333,7 @@ abstract class ArchiveReader
 		// Store the data locally up to max bytes
 		$data = ($dsize > $this->maxReadBytes) ? substr($data, 0, $this->maxReadBytes) : $data;
 		$this->dataSize = strlen($data);
-		if (!$this->end) {
+		if (!isset($range[1])) {
 			$this->end = $this->dataSize - 1;
 		}
 		if (!$this->checkRange()) {
@@ -563,13 +571,15 @@ abstract class ArchiveReader
 	 */
 	protected function setRange(?array $range = null): bool
 	{
-		$start = isset($range[0]) ? (int) $range[0] : 0;
-		$end   = isset($range[1]) ? (int) $range[1] : 0;
-
-		if ($start < 0 || $end < 0) {
-			$this->error = "Start ($start) and end ($end) points must be positive integers";
-			return false;
+		foreach ([$range[0] ?? 0, $range[1] ?? 0] as $value) {
+			if ((!is_int($value) && !(is_string($value) && preg_match('/^[0-9]+$/D', $value)))
+				|| $value < 0 || $value > PHP_INT_MAX) {
+				$this->error = 'Start and end points must be positive integers or zero';
+				return false;
+			}
 		}
+		$start = (int) ($range[0] ?? 0);
+		$end = (int) ($range[1] ?? 0);
 		if ($end < $start) {
 			$this->error = "End point ($end) must be higher than start point ($start)";
 			return false;
@@ -611,21 +621,24 @@ abstract class ArchiveReader
 	 */
 	protected function getRange(array $range)
 	{
-		// Check that the requested range is valid
-		$original = [$this->start, $this->end, $this->length];
-		if (!$this->setRange($range)) {
-			[$this->start, $this->end, $this->length] = $original;
-			return false;
+		return $this->withRange($range, function () {
+			return $this->read($this->length);
+		});
+	}
+
+	private function withRange(array $range, callable $operation)
+	{
+		$original = [$this->start, $this->end, $this->length, $this->offset];
+		try {
+			if (!$this->setRange($range)) {
+				return false;
+			}
+			$this->seek(0);
+			return $operation();
+		} finally {
+			[$this->start, $this->end, $this->length, $offset] = $original;
+			$this->seek($offset);
 		}
-
-		// Get the data
-		$this->seek(0);
-		$data = $this->read($this->length);
-
-		// Restore the original range
-		[$this->start, $this->end, $this->length] = $original;
-
-		return $data;
 	}
 
 	/**
@@ -642,29 +655,161 @@ abstract class ArchiveReader
 	 */
 	protected function saveRange(array $range, $destination)
 	{
-		// Check that the requested range is valid
-		$original = [$this->start, $this->end, $this->length];
-		if (!$this->setRange($range)) {
-			[$this->start, $this->end, $this->length] = $original;
+		return $this->withRange($range, function () use ($destination) {
+			return $this->writeDestination($destination, function () {
+				return $this->read(min(65536, $this->length - $this->offset));
+			});
+		});
+	}
+
+	/** Read a raw file entry, including a stored file with no payload. */
+	protected function readFileEntry($filename, $destination = null)
+	{
+		if ($this->data === '' && !is_resource($this->handle)) {
+			$this->error = 'No archive data available';
 			return false;
 		}
-
-		// Write the buffered data to disk
-		$this->seek(0);
-		$fh = fopen($destination, 'wb');
-		$rlen = $this->length;
-		$written = 0;
-		while ($this->offset < $this->length) {
-			$data = $this->read(min(1024, $rlen));
-			$rlen -= strlen($data);
-			$written += fwrite($fh, $data);
+		$info = $this->getFileInfo($filename);
+		$this->error = '';
+		if (isset($info['range'])) {
+			$range = explode('-', $info['range']);
+			return $destination === null ? $this->getRange($range) : $this->saveRange($range, $destination);
 		}
-		fclose($fh);
+		if ($info && $info['size'] === 0 && empty($info['compressed']) && empty($info['pass'])) {
+			return $destination === null ? '' : $this->writeDestination($destination, function () {
+				return '';
+			});
+		}
+		$this->error = "Could not find file info for: ({$filename})";
+		return false;
+	}
 
-		// Restore the original range
-		[$this->start, $this->end, $this->length] = $original;
+	/** Publish the destination only after the producer and all writes succeed. */
+	private function writeDestination($destination, callable $nextChunk)
+	{
+		$dir = realpath(dirname($destination));
+		if (!$dir || !is_dir($dir) || (file_exists($destination) && (!is_file($destination) || !is_writable($destination)))
+			|| ($this->file && realpath($destination) === $this->file)) {
+			$this->error = "Invalid destination ($destination)";
+			return false;
+		}
+		$temp = @tempnam($dir, 'rar');
+		if ($temp === false) {
+			$this->error = "Could not create destination ($destination)";
+			return false;
+		}
+		$handle = null;
+		try {
+			if (dirname($temp) !== $dir || !($handle = @fopen($temp, 'wb'))) {
+				$this->error = "Could not open destination ($destination)";
+				return false;
+			}
+			$written = 0;
+			while (($chunk = $nextChunk()) !== '') {
+				if ($chunk === false) {
+					return false;
+				}
+				while ($chunk !== '') {
+					$count = @fwrite($handle, $chunk);
+					if (!$count) {
+						$this->error = "Could not write destination ($destination)";
+						return false;
+					}
+					$written += $count;
+					$chunk = substr($chunk, $count);
+				}
+			}
+			if (!@fflush($handle) || !@fclose($handle) || !@rename($temp, $destination)) {
+				$this->error = "Could not finish destination ($destination)";
+				return false;
+			}
+			$temp = null;
+			return $written;
+		} finally {
+			if (is_resource($handle)) {
+				fclose($handle);
+			}
+			if ($temp !== null) {
+				@unlink($temp);
+			}
+		}
+	}
 
-		return $written;
+	/** Stream one member and check the client status before committing output. */
+	protected function extractWithClient($filename, $destination, $password, string $options, bool $unrar)
+	{
+		if (!$this->externalClient || (!$this->file && $this->data === '')) {
+			$this->error = 'An external client and valid data source are needed';
+			return false;
+		}
+		if (!($info = $this->getFileInfo($filename))) {
+			$this->error = "Could not find file info for: ({$filename})";
+			return false;
+		}
+		if ($password === null && !empty($info['pass'])) {
+			$this->error = "The file is passworded: ({$filename})";
+			return false;
+		}
+		$this->error = '';
+		// External clients need a standalone archive for a stored child range.
+		if ($this->start !== 0 || $this->length !== ($this->file ? $this->fileSize : $this->dataSize)) {
+			if ($this->tempDataFile === null) {
+				$temp = $this->createTempFile();
+				if ($this->saveRange([$this->start, $this->end], $temp) === false) {
+					return false;
+				}
+				$this->tempDataFile = $temp;
+			}
+			$source = $this->tempDataFile;
+		} else {
+			$source = $this->file ?: $this->createTempDataFile();
+		}
+		if ($unrar && DIRECTORY_SEPARATOR !== '\\') {
+			$filename = str_replace('\\', '/', $filename);
+		}
+		$pass = $password !== null && $password !== '' ? '-p'.escapeshellarg($password) : ($unrar ? '-p-' : '');
+		$errorFile = $this->createTempFile();
+		$command = escapeshellarg($this->externalClient)." $options $pass -- "
+			.escapeshellarg($source).' '.escapeshellarg($this->sanitizeString($filename))
+			.' 2> '.escapeshellarg($errorFile);
+		$pipe = new PipeReader;
+		try {
+			if (!$pipe->open($command)) {
+				$this->error = 'Could not start external client';
+				return false;
+			}
+			$nextChunk = function () use ($pipe, $errorFile) {
+				$chunk = $pipe->read(65536, false);
+				if ($chunk !== '' && !$pipe->error) {
+					return $chunk;
+				}
+				$pipe->close();
+				if ($pipe->error || $pipe->exitCode !== 0) {
+					$this->error = $pipe->error ?: trim((string) @file_get_contents($errorFile));
+					if ($this->error === '') {
+						$this->error = "External client exited with status {$pipe->exitCode}";
+					}
+					return false;
+				}
+				return '';
+			};
+			if ($destination !== null) {
+				return $this->writeDestination($destination, $nextChunk);
+			}
+			$data = '';
+			while (($chunk = $nextChunk()) !== '') {
+				if ($chunk === false) {
+					return false;
+				}
+				$data .= $chunk;
+			}
+			return $data;
+		} finally {
+			$pipe->close();
+			if (@unlink($errorFile)) {
+				unset($this->tempFiles[pathinfo($errorFile, PATHINFO_FILENAME)]);
+			}
+		}
 	}
 
 	/**
@@ -691,12 +836,12 @@ abstract class ArchiveReader
 		// Read the requested bytes
 		if ($this->file && is_resource($this->handle)) {
 			$read = fread($this->handle, $num);
-		} elseif ($this->data) {
+		} elseif ($this->data !== '') {
 			$read = substr($this->data, $this->tell(), $num);
 		}
 
 		// Confirm the read length
-		if (!isset($read) || (($rlen = strlen($read)) < $num)) {
+		if (!isset($read) || $read === false || (($rlen = strlen($read)) < $num)) {
 			$rlen = $rlen ?? 'none';
 			$this->error = "Not enough data to read ({$num} bytes requested, {$rlen} available)";
 			throw new \RangeException($this->error);
@@ -734,7 +879,10 @@ abstract class ArchiveReader
 				$this->error = 'The file is too large for this PHP version (> '.self::formatSize($max).')';
 				throw new \RuntimeException($this->error);
 			}
-			fseek($this->handle, $file_pos, SEEK_SET);
+			if (fseek($this->handle, $file_pos, SEEK_SET) !== 0) {
+				$this->error = "Could not seek to byte $file_pos";
+				throw new \RuntimeException($this->error);
+			}
 		}
 
 		$this->offset = $pos;
@@ -778,48 +926,32 @@ abstract class ArchiveReader
 	 */
 	protected function createTempDataFile(): string
 	{
-		[$hash, $dest] = $this->getTempFileName();
-
-		if (file_exists($dest)) {
-			return $this->tempFiles[$hash] = $dest;
+		if ($this->tempDataFile === null) {
+			$this->tempDataFile = $this->writeTempFile($this->data);
 		}
-
-		file_put_contents($dest, $this->data);
-		chmod($dest, 0777);
-
-		return $this->tempFiles[$hash] = $dest;
+		return $this->tempDataFile;
 	}
 
-	/**
-	 * Calculates a temporary file name based on hashes of the given data string
-	 * or the stored data.
-	 *
-	 * @param   string $data the source data to be hashed
-	 *
-	 * @return  array   the hash and temporary file path values
-	 * @throws \RuntimeException
-	 */
-	protected function getTempFileName(?string $data = null): array
-	{
-		$hash = $data ? md5($data) : md5(substr($this->data, 0, 16*1024));
-		$path = $this->getTempDirectory().DIRECTORY_SEPARATOR.$hash.'.tmp';
+	private $tempDataFile;
 
-		return [$hash, $path];
+	protected function writeTempFile(string $data): string
+	{
+		$file = $this->createTempFile();
+		if (@file_put_contents($file, $data) !== strlen($data)) {
+			throw new \RuntimeException('Could not write temporary archive');
+		}
+		return $file;
 	}
 
-	/**
-	 * Returns the absolute path to the directory for storing temporary files,
-	 * and creates any parent directories if they don't already exist.
-	 *
-	 * @return  string  the temporary directory path
-	 * @throws \RuntimeException
-	 */
-	protected function getTempDirectory(): string
+	/** tempnam creates a new private file even for identical inputs. */
+	protected function createTempFile(): string
 	{
-		$dir = sys_get_temp_dir().DIRECTORY_SEPARATOR.'archivereader';
-		self::makeDirectory($dir);
-
-		return $dir;
+		$file = @tempnam(sys_get_temp_dir(), 'rar');
+		if ($file === false) {
+			throw new \RuntimeException('Could not create temporary file');
+		}
+		$this->tempFiles[pathinfo($file, PATHINFO_FILENAME)] = $file;
+		return $file;
 	}
 
 	/**
@@ -833,17 +965,13 @@ abstract class ArchiveReader
 			@unlink($temp);
 		}
 		$this->tempFiles = [];
+		$this->tempDataFile = null;
 	}
 	
-	/**
-	* Sanitize strings containing NULL bytes
-	*
-	* @param string $str
-	* @return string
-	*/
+	/** Remove embedded NUL bytes before passing a name to the client. */
 	protected function sanitizeString($str)
 	{
-	return str_replace("\x00", '', $str);
+		return str_replace("\x00", '', $str);
 	}
 
 	/**

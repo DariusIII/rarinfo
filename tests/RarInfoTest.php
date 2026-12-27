@@ -301,6 +301,9 @@ class RarInfoTest extends TestCase
 	 */
 	protected function getUnrarPath()
 	{
+		if ($path = getenv('RARINFO_UNRAR')) {
+			return $path;
+		}
 		$unrar = DIRECTORY_SEPARATOR === '\\'
 			? __DIR__ .'\bin\unrar\UnRAR.exe'
 			: __DIR__ .'/bin/unrar/unrar';
@@ -366,23 +369,25 @@ class RarInfoTest extends TestCase
 	public function testRar50BadExtraSize(): void
 	{
 		$rar = new RarInfo;
-		$rar->open($this->fixturesDir.'/rar50_bad_extra_size.rar');
-		$this->assertSame(RarInfo::FMT_RAR50, $rar->format);
-		$this->assertEmpty($rar->error);
-		// The third file entry is corrupt, so isn't displayed in file list
-		$this->assertSame(3, $rar->fileCount);
-		$files = $rar->getFileList();
-		$this->assertCount(2, $files);
-		// Bad block, header size points beyond file end
-		$blocks = $rar->getBlocks();
-		$this->assertSame(5, count($blocks));
-		$this->assertSame('File', $blocks[4]['type']);
-		$this->assertSame(11, $blocks[4]['extra_size']);
-		$this->assertEmpty($blocks[4]['file_name']);
-		// Comments in summary
-		$summary = $rar->getSummary();
-		$this->assertArrayHasKey('comments', $summary);
-		$this->assertStringStartsWith('German:', $summary['comments']);
+		// The third file in this sample starts at byte 4194463. Its extra
+		// area is 11 bytes, but the complete header is only 51 bytes.
+		$offset = 4194463;
+		$data = file_get_contents($this->fixturesDir.'/rar50_quickopen.rar', false, null, 0, $offset + 51);
+		$this->assertSame(11, ord($data[$offset + 7]));
+		$rar->setMaxReadBytes(strlen($data));
+
+		// Try both a truncated header and an impossible extra area size.
+		$oversized = $data;
+		$oversized[$offset + 7] = chr(127);
+		foreach ([substr($data, 0, -1), $oversized] as $fragment) {
+			$this->assertTrue($rar->setData($fragment, true));
+			$this->assertSame(RarInfo::FMT_RAR50, $rar->format);
+			$this->assertEmpty($rar->error);
+			$this->assertSame(2, $rar->fileCount);
+			$this->assertSame(['testdir/4mb.txt', 'testdir'], array_column($rar->getFileList(), 'name'));
+			$this->assertCount(4, $rar->getBlocks());
+			$this->assertSame("a test file comment\x00", $rar->getSummary()['comments']);
+		}
 	}
 
 

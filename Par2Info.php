@@ -355,6 +355,11 @@ class Par2Info extends ArchiveReader
 		// Convert packet size (64-bit integer)
 		$packet['head_length'] = self::int64($packet['head_length'], $packet['head_length_high']);
 
+		if ($packet['head_length'] < 64 || $packet['head_length'] > $this->length - $packet['offset']
+			|| $packet['head_length'] % 4 !== 0) {
+			throw new \RangeException('Invalid PAR2 packet length');
+		}
+
 		// Add offset info for next packet (if any)
 		$packet['next_offset'] = $packet['offset'] + $packet['head_length'];
 
@@ -378,10 +383,15 @@ class Par2Info extends ArchiveReader
 
 		// Check the MD5 hash of the data from head_set_id to packet end
 		$this->seek($packet['offset'] + 32);
-		$data = $this->read($packet['head_length'] - 32);
-		$this->seek($offset);
-
-		return (md5($data) === $packet['head_hash']);
+		$hash = hash_init('md5');
+		try {
+			while ($this->offset < $packet['next_offset']) {
+				hash_update($hash, $this->read(min(65536, $packet['next_offset'] - $this->offset)));
+			}
+			return hash_final($hash) === $packet['head_hash'];
+		} finally {
+			$this->seek($offset);
+		}
 	}
 	
 	/**
@@ -395,10 +405,22 @@ class Par2Info extends ArchiveReader
 	 */
 	protected function processPacket(&$packet): void
 	{
+		$size = $packet['head_length'] - 64;
+		$type = $packet['head_type'];
+		if (($type === self::PACKET_MAIN && ($size < 12 || ($size - 12) % 16 !== 0))
+			|| ($type === self::PACKET_FILEDESC && $size < 56)
+			|| ($type === self::PACKET_FILEVER && ($size < 16 || ($size - 16) % 20 !== 0))
+			|| ($type === self::PACKET_RECOVERY && $size < 4)) {
+			throw new \RangeException('Invalid PAR2 packet body');
+		}
+
 		// Packet type: MAIN
 		if ($packet['head_type'] === self::PACKET_MAIN) {
 			$packet += self::unpack(self::FORMAT_PACKET_MAIN, $this->read(12));
 			$packet['block_size'] = self::int64($packet['block_size'], $packet['block_size_high']);
+			if ($packet['rec_file_count'] > intdiv($size - 12, 16)) {
+				throw new \RangeException('Invalid PAR2 recovery file count');
+			}
 			$this->blockSize = $packet['block_size'];
 
 			// Unpack the File IDs of all files in the recovery set

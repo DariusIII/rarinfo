@@ -1,14 +1,78 @@
-
 [![Latest Stable Version](https://poser.pugx.org/dariusiii/rarinfo/v/stable)](https://packagist.org/packages/dariusiii/rarinfo)
 [![Total Downloads](https://poser.pugx.org/dariusiii/rarinfo/downloads)](https://packagist.org/packages/dariusiii/rarinfo)
 [![License](https://poser.pugx.org/dariusiii/rarinfo/license)](https://packagist.org/packages/dariusiii/rarinfo)
 
+# RarInfo
 
+Inspect RAR, ZIP, 7z, SRR, PAR2 and SFV files in PHP. Archive metadata and
+stored entries can be read directly. Compressed members and encoded 7z headers
+require an external client. See the [releases](https://github.com/DariusIII/rarinfo/releases)
+for published versions.
 
-A set of basic utility classes for working with RAR archives and related parity
-and verification files in pure PHP (no external dependencies). See the [Releases]
-(https://github.com/DariusIII/rarinfo/releases) page for versioned releases of the
-whole library, which contains:
+## Reading archives
+
+Install with `composer require dariusiii/rarinfo`. The package declares PHP 7.2
+through 8.6 support. Enable `iconv` for Unicode filenames in RAR and 7z.
+
+```php
+use dariusiii\rarinfo\ArchiveInfo;
+
+require 'vendor/autoload.php';
+
+$archive = new ArchiveInfo();
+$archive->setMaxReadBytes(8 * 1024 * 1024);
+$archive->setMaxFilenameLength(1024);
+
+if (!$archive->open('example.zip')) {
+    throw new RuntimeException($archive->error);
+}
+
+foreach ($archive->getArchiveFileList() as $entry) {
+    echo $entry['source'].' > '.($entry['name'] ?? $entry['error']).PHP_EOL;
+}
+```
+
+- `open()` streams a file. `setData($bytes, true)` analyzes a fragment in memory.
+  The read limit defaults to 1 MiB and controls signature scans and the amount
+  of input retained by `setData()`. It does not cap decompressed output.
+- The optional third argument to either method is a zero-based inclusive
+  range. For example, `[0, 0]` selects only the first byte.
+- Filenames default to 256 bytes. Set a larger limit before opening an archive
+  if truncation could hide extensions or make different names look identical.
+- `getArchiveFileList()` returns a flat list. Pass `true, true` to include
+  metadata from embedded SRR, SFV and PAR2 files. Use the returned `source`
+  with `getFileData('file.txt', 'main > commented.rar')` or
+  `saveFileData('file.txt', $destination, $source)` for raw bytes.
+  A compressed entry's range covers packed data. A fragment can contain only
+  part of that data, and solid 7z entries can share a packed block.
+
+## External extraction
+
+Configure executable paths before opening the archive, especially for encoded
+7z headers. Adjust these paths for your system.
+
+```php
+$archive = new ArchiveInfo();
+$archive->setExternalClients([
+    ArchiveInfo::TYPE_RAR => '/usr/bin/unrar',
+    ArchiveInfo::TYPE_ZIP => '/usr/bin/7zz',
+    ArchiveInfo::TYPE_SZIP => '/usr/bin/7zz',
+]);
+
+if (!$archive->open('example.rar') ||
+    $archive->extractFile('entry.txt', 'output.txt', null, 'main > child.zip') === false) {
+    throw new RuntimeException($archive->error);
+}
+```
+
+Choose the destination path in your application. A successful save replaces
+the destination with a private file and returns the byte count. Without a
+destination, `extractFile()` returns the full output in memory. Check for
+`=== false` to distinguish errors from empty output. Automatic recursion
+does not decrypt password-protected children. Direct `SzipInfo` callers can
+set a header password with `setPassword()` before opening the file.
+
+## Reader history
 
 ArchiveReader
 -------------------------------
@@ -213,38 +277,26 @@ A utility class for handling the piped output of an external command.
 - 1.0 Initial release
 
 
-Testing
--------------------------------
-Some basic unit tests using [PHPUnit](https://phpunit.readthedocs.io/en/7.3/)
-are in `/tests`, with sample files in `/tests/fixtures` (run `generate.php` from there first
-and on each pull), more coverage and any Github-friendly samples are always welcome. Some
-optional tests require external binaries (see `/tests/bin/README.md`). Enjoy :)
+## Testing
 
-Recent Compatibility Updates (February 2026)
--------------------------------
+With development dependencies installed, run the following from the project root.
 
-### RAR Format Support
-- **RAR 1.4, 1.5-4.x, and 5.0**: Fully supported across all versions
-- **WinRAR 6.x and 7.x**: Compatible (use RAR 5.0 format internally)
-- **Enhanced RAR 5.0 features**:
-  - Symlink/hardlink support (Unix and Windows)
-  - Unix owner information (UID/GID/username/groupname)
-  - Nanosecond precision timestamps
-  - Proper file list filtering (excludes comment and quick-open service blocks)
+```sh
+php tests/fixtures/generate.php
+php vendor/bin/phpunit --exclude-group external
+RARINFO_UNRAR=/usr/bin/unrar RARINFO_7Z=/usr/bin/7zz php vendor/bin/phpunit
+```
 
-### 7-Zip Format Support
-- **Compression Methods**: Added support for LZMA2, PPMd, BCJ, BCJ2, ARM, ARMT, ARM64, BZIP2, DEFLATE, DEFLATE64, and Zstandard (ZSTD)
-- **Archive Features**: Properly handles solid packs, encrypted headers, and multi-block archives
+The generator writes ignored local snapshots for five data providers. Run it
+once before testing. Use `-p` to preview and `-r` to refresh only after reviewing
+any parser changes. These snapshots check consistency with the version that
+generated them. The explicit test assertions cover expected behavior independently.
 
-### PHP Compatibility
-- **PHP 7.2 - 8.6**: Fully compatible with explicit nullable type declarations
-- **PHPUnit 9.x**: All tests updated and compatible
-- **Type Safety**: Enhanced type declarations throughout codebase
+The full suite also needs UnRAR and a 7-Zip executable. The environment variables
+above override the [local test paths](tests/bin/README.md). CI uses standalone
+PHPUnit 8.5 for PHP 7.2 and PHPUnit 9.6 for later PHP versions, keeping the
+development lockfile separate from runtime compatibility testing.
 
-### Bug Fixes
-- Fixed `RarInfo::getFileList()` to properly exclude service blocks
-- Fixed `SzipInfo` null-safety for file name parsing
-- Fixed `ArchiveInfo::getReader()` nullable return type
-- Enhanced error handling for missing or corrupt archive data
-
-
+The full suite was verified locally on PHP 7.3, 7.4, 8.1, 8.3, 8.4 and 8.5.
+Nested listing and extraction smoke tests also passed on PHP 7.2, 8.0 and 8.2.
+PHP 8.6 is included in the CI matrix and was unavailable for local verification.

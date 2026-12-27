@@ -109,4 +109,20 @@ class Par2InfoTest extends TestCase
 		$this->assertSame('Created by QuickPar 0.4', $par2->client);
 	}
 
+	public function testPacketLengthsAndRecoveryCountsRespectPacketBoundaries(): void
+	{
+		$reader = new Par2Info;
+		$data = file_get_contents($this->fixturesDir.'/testdata.par2');
+		$this->assertFalse($reader->setData(substr($data, 0, 64)));
+		$this->assertNotEmpty($reader->error);
+
+		// A main packet claiming one file but with no room for a file ID.
+		$body = str_repeat("\0", 16).Par2Info::PACKET_MAIN.pack('V3', 4096, 0, 1);
+		$packet = Par2Info::PACKET_MARKER.pack('V2', 32 + strlen($body), 0).md5($body, true).$body;
+		$this->assertFalse($reader->setData($packet.$data));
+		$this->assertSame([], $reader->getFileList());
+		$this->assertTrue($reader->setData($data));
+		$this->assertCount(10, $reader->getFileList());
+	}
+
 } // End Par2InfoTest

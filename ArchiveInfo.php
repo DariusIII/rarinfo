@@ -132,9 +132,7 @@ class ArchiveInfo extends ArchiveReader
 	{
 		$this->readers = $readers;
 		$this->inheritReaders = $recursive;
-		if ($recursive) {
-			$this->archives = [];
-		}
+		$this->clearArchiveCache();
 	}
 	
 	/**
@@ -154,12 +152,12 @@ class ArchiveInfo extends ArchiveReader
 	 */
 	public function setExternalClients(array $clients): void
 	{
-		if ($this->reader && isset($clients[$this->type])) {
-			$this->reader->setExternalClient($clients[$this->type]);
+		if ($this->reader && method_exists($this->reader, 'setExternalClient')) {
+			$this->reader->setExternalClient($clients[$this->type] ?? '');
 		}
 		
 		$this->externalClients = $clients;
-		$this->archives = [];
+		$this->clearArchiveCache();
 		if ($this->reader) {
 			unset($this->error);
 		}
@@ -176,9 +174,33 @@ class ArchiveInfo extends ArchiveReader
 	public function setArchiveExtensions($extensions): void
 	{
 		$this->extensions = $extensions;
-		$this->archives = [];
+		$this->clearArchiveCache();
 	}
 	
+	public function setMaxReadBytes($bytes): void
+	{
+		parent::setMaxReadBytes($bytes);
+		if ($this->reader) {
+			$this->reader->setMaxReadBytes($this->maxReadBytes);
+			$this->clearArchiveCache();
+		}
+	}
+
+	public function setMaxFilenameLength($bytes): void
+	{
+		parent::setMaxFilenameLength($bytes);
+		if ($this->reader) {
+			$this->reader->setMaxFilenameLength($this->maxFilenameLength);
+			$this->clearArchiveCache();
+		}
+	}
+
+	private function clearArchiveCache(): void
+	{
+		$this->archives = [];
+		$this->archivesScanned = false;
+	}
+
 	/**
 	 * Convenience method that outputs a summary list of the archive information,
 	 * useful for pretty-printing.
@@ -224,7 +246,7 @@ class ArchiveInfo extends ArchiveReader
 	 * Returns a list of records for each of the files in the archive by delegation
 	 * to the stored reader.
 	 *
-	 * @return  array|boolean  list of file records, or false if none are available
+	 * @return  array  list of file records, empty when no reader is available
 	 * @throws \BadMethodCallException
 	 */
 	public function getFileList(): array
@@ -234,7 +256,7 @@ class ArchiveInfo extends ArchiveReader
 			return $this->__call('getFileList', $args);
 		}
 		
-		return false;
+		return [];
 	}
 	
 	/**
@@ -330,21 +352,20 @@ class ArchiveInfo extends ArchiveReader
 			return false;
 		}
 		
-		if (empty($this->archives)) {
-			$extensions = !empty($this->extensions) ? "/^({$this->extensions})$/" : false;
+		if (!$this->archivesScanned) {
+			$archives = [];
 			foreach ($this->reader->getFileList() as $file) {
-				if ($extensions && !preg_match($extensions, pathinfo($file['name'], PATHINFO_EXTENSION))) {
+				$name = $file['name'];
+				if (!isset($file['range']) || !$this->matchesExtension($name) || isset($archives[$name])) {
 					continue;
 				}
-				if (($archive = $this->getArchive($file['name']))
-					&& ($archive->type !== self::TYPE_NONE || empty($archive->readers))
-				) {
-					$this->archives[$file['name']] = $archive;
+				$archive = $this->archives[$name] ?? $this->openEmbeddedArchive($file);
+				if ($archive->type !== self::TYPE_NONE || empty($archive->readers)) {
+					$archives[$name] = $archive;
 				}
 			}
-			if (!empty($this->externalClients)) {
-				$this->extractArchives();
-			}
+			$this->archives = $archives;
+			$this->archivesScanned = true;
 		}
 		if ($summary) {
 			$ret = [];
@@ -383,74 +404,61 @@ class ArchiveInfo extends ArchiveReader
 		
 		foreach ($this->reader->getFileList() as $file) {
 			if ($file['name'] === $filename && isset($file['range'])) {
-				
-				// Create the new archive object
-				$archive = new self;
-				$archive->externalClients = $this->externalClients;
-				$archive->extensions = $this->extensions;
-				if ($this->inheritReaders) {
-					$archive->setReaders($this->readers, true);
+				$archive = $this->openEmbeddedArchive($file);
+				if ($this->matchesExtension($filename) && ($archive->type !== self::TYPE_NONE || empty($archive->readers))) {
+					$this->archives[$filename] = $archive;
 				}
-				
-				// Extract any compressed data to a temporary file if supported
-				if (!empty($file['compressed']) && empty($file['pass']) && $this->canExtract()) {
-					[$hash, $temp] = $this->getTempFileName("{$file['name']}:{$file['range']}");
-					if (!isset($this->tempFiles[$hash])) {
-						$this->reader->extractFile($file['name'], $temp);
-						@chmod($temp, 0777);
-						$this->tempFiles[$hash] = $temp;
-					}
-					if ($this->reader->error) {
-						$archive->error = $this->reader->error;
-						$archive->readers = [];
-					} else {
-						$archive->open($temp, $this->isFragment);
-						$archive->isTemporary = true;
-					}
-					return $archive;
-				}
-				
-				// Otherwise we shouldn't process any files that are unreadable
-				if (!empty($file['compressed']) || !empty($file['pass'])) {
-					$archive->readers = [];
-				}
-				
-				// Try to parse the raw source file/data
-				$range = explode('-', $file['range']);
-				if ($this->file) {
-					$archive->open($this->file, $this->isFragment, $range);
-				} else {
-					$archive->setData($this->data, $this->isFragment, $range);
-				}
-				
-				// Make error messages more specific
-				if (!empty($file['compressed'])) {
-					$archive->error = 'The archive is compressed and cannot be read';
-				}
-				if (!empty($archive->isEncrypted) || !empty($file['pass'])) {
-					$archive->error = 'The archive is encrypted and cannot be read';
-				}
-				
 				return $archive;
 			}
 		}
-		
-		// Something went wrong
 		return false;
 	}
-	
-	/**
-	 * Provides the contents of the current archive in a flat list, optionally
-	 * recursing through all embedded archives as well, with a 'source' field
-	 * added to each item that includes the archive source path.
-	 *
-	 * If $all is set to true, the file lists of all the supported archive types
-	 * will be merged in the flat list, not just those that allow recursion. This
-	 * should be used with caution, as the output varies between readers and the
-	 * only guaranteed results are:
-	 *
-	 *     array('name'  => '...', 'source' => '...') or:
-	 *     array('error' => '...', 'source' => '...')
+
+	private function matchesExtension($filename): bool
+	{
+		return !$this->extensions || preg_match("/^({$this->extensions})$/", pathinfo($filename, PATHINFO_EXTENSION));
+	}
+
+	private function openEmbeddedArchive(array $file): self
+	{
+		$archive = new self;
+		$archive->externalClients = $this->externalClients;
+		$archive->extensions = $this->extensions;
+		$archive->setMaxReadBytes($this->maxReadBytes);
+		$archive->setMaxFilenameLength($this->maxFilenameLength);
+		if ($this->inheritReaders) {
+			$archive->setReaders($this->readers, true);
+		}
+
+		if (!empty($file['compressed']) && empty($file['pass']) && $this->canExtract()) {
+			$temp = $this->createTempFile();
+			if ($this->reader->extractFile($file['name'], $temp) === false) {
+				$archive->error = $this->reader->error ?: 'Could not extract embedded archive';
+				$archive->readers = [];
+			} else {
+				$archive->open($temp, $this->isFragment);
+			}
+			return $archive;
+		}
+
+		if (!empty($file['compressed']) || !empty($file['pass'])) {
+			$archive->readers = [];
+		}
+		$range = explode('-', $file['range']);
+		if ($this->file) {
+			$archive->open($this->file, $this->isFragment, $range);
+		} else {
+			$archive->setData($this->data, $this->isFragment, $range);
+		}
+
+		if (!empty($archive->isEncrypted) || !empty($file['pass'])) {
+			$archive->error = 'The archive is encrypted and cannot be read';
+		} elseif (!empty($file['compressed'])) {
+			$archive->error = 'The archive is compressed and cannot be read';
+		}
+		return $archive;
+	}
+
 	/**
 	 * Returns a flat list of all the files stored in the top-level archive and
 	 * any nested archives, with the source path info appended to each item.
@@ -496,9 +504,13 @@ class ArchiveInfo extends ArchiveReader
 				}
 				
 				// Otherwise merge recursively
-				$ret[] = $this->flattenFileList($files, $branch, $all);
+				foreach ($this->flattenFileList($files, $branch, $all) as $entry) {
+					$ret[] = $entry;
+				}
 				if ($archive->containsArchive()) {
-					$ret[] = $archive->getArchiveFileList(true, $all, $branch);
+					foreach ($archive->getArchiveFileList(true, $all, $branch) as $entry) {
+						$ret[] = $entry;
+					}
 				}
 			}
 		}
@@ -517,17 +529,26 @@ class ArchiveInfo extends ArchiveReader
 	 */
 	public function getArchiveFromSource($source)
 	{
-		$this->getArchiveFileList(true);
-		$source = explode(' > ', $source);
-		$archive = false;
+		if (is_string($source)) {
+			$source = explode(' > ', $source);
+		}
+		if (!$this->reader || !is_array($source) || !$source) {
+			return false;
+		}
+		$archive = $this;
+		if (reset($source) === self::MAIN_SOURCE) {
+			array_shift($source);
+		}
 		foreach ($source as $file) {
-			$archive = ($file === self::MAIN_SOURCE) ? $this : $archive->getArchive($file);
-			if (!$archive) {
-				break;
+			if (!is_string($file) || $file === '') {
+				return false;
+			}
+			$archive = $archive->getArchive($file);
+			if (!$archive || !$archive->reader) {
+				return false;
 			}
 		}
-		
-		return $archive ?? false;
+		return $archive;
 	}
 	
 	/**
@@ -544,19 +565,7 @@ class ArchiveInfo extends ArchiveReader
 	 */
 	public function getFileData($filename, $source = self::MAIN_SOURCE)
 	{
-		// Check that a valid data source is available
-		if (!$this->reader || ($this->reader->data === '' && $this->reader->handle === null))
-			return false;
-		
-		// Get the absolute start/end positions
-		if (!($info = $this->getFileInfo($filename, $source)) || empty($info['range'])) {
-			$in_source = $source ? " in: ({$source})" : '';
-			$this->error = "Could not find file info for: ({$filename}){$in_source}";
-			return false;
-		}
-		unset($this->error);
-		
-		return $this->reader->getRange(explode('-', $info['range']));
+		return $this->readFromSource($source, $filename);
 	}
 	
 	/**
@@ -574,28 +583,34 @@ class ArchiveInfo extends ArchiveReader
 	 */
 	public function saveFileData($filename, $destination, $source = self::MAIN_SOURCE)
 	{
-		// Check that a valid data source is available
-		if (!$this->reader || ($this->reader->data === '' && $this->reader->handle === null)) {
-			return false;
-		}
-		
-		// Get the absolute start/end positions
-		if (!($info = $this->getFileInfo($filename, $source)) || empty($info['range'])) {
-			$in_source = $source ? " in: ({$source})" : '';
-			$this->error = "Could not find file info for: ({$filename}){$in_source}";
-			return false;
-		}
-		unset($this->error);
-		
-		return $this->reader->saveRange(explode('-', $info['range']), $destination);
+		return $this->readFromSource($source, $filename, $destination);
 	}
-	
+
+	private function readFromSource($source, $filename, $destination = null)
+	{
+		$archive = $this->getArchiveFromSource($source);
+		if (!$archive || !$archive->allowsRecursion()) {
+			$this->error = 'Not a valid archive source';
+			return false;
+		}
+		$reader = $archive->reader;
+		$result = $destination === null
+			? $reader->getFileData($filename)
+			: $reader->saveFileData($filename, $destination);
+		if ($result === false) {
+			$this->error = $reader->error ?: "Could not find file info for: ({$filename})";
+		} else {
+			unset($this->error);
+		}
+		return $result;
+	}
+
 	/**
 	 * Extracts a compressed or encrypted file using one of the configured external
 	 * clients, optionally returning the data or saving it to file.
 	 *
-	 * Note that this method will fail with uncompressed or unencrypted files in
-	 * embedded archives - use getFileData() or saveFileData() instead.
+	 * For stored, unencrypted entries getFileData() and saveFileData() avoid
+	 * invoking an external client.
 	 *
 	 * @param   string $filename    name of the file to extract
 	 * @param   string $destination full path of the file to create
@@ -742,12 +757,8 @@ class ArchiveInfo extends ArchiveReader
 	 */
 	public $externalClients = [];
 	
-	/**
-	 * Is the current archive being processed from a temporary file?
-	 * @var boolean
-	 */
-	protected $isTemporary = false;
-	
+	private $archivesScanned = false;
+
 	/**
 	 * The regex for filtering any valid archive extensions.
 	 * @var string
@@ -799,12 +810,15 @@ class ArchiveInfo extends ArchiveReader
 			
 			// Analyze the source with a new reader
 			$reader = new $class;
-			if ($this->file) {
-				$reader->open($this->file, $this->isFragment, $range);
-			} else {
-				$reader->setData($this->data, $this->isFragment, $range);
+			$reader->setMaxReadBytes($this->maxReadBytes);
+			$reader->setMaxFilenameLength($this->maxFilenameLength);
+			if (!empty($this->externalClients[$type])) {
+				$reader->setExternalClient($this->externalClients[$type]);
 			}
-			if ($reader->error) {
+			$opened = $this->file
+				? $reader->open($this->file, $this->isFragment, $range)
+				: $reader->setData($this->data, $this->isFragment, $range);
+			if (!$opened || $reader->error) {
 				continue;
 			}
 			
@@ -813,9 +827,6 @@ class ArchiveInfo extends ArchiveReader
 				$start = $start ?? $marker;
 				if ($marker <= $start) {
 					$start = $marker;
-					if (!empty($this->externalClients[$type])) {
-						$reader->setExternalClient($this->externalClients[$type]);
-					}
 					$this->reader = $reader;
 					$this->type = $type;
 				}
@@ -826,33 +837,6 @@ class ArchiveInfo extends ArchiveReader
 		}
 		
 		return isset($this->reader);
-	}
-	
-	/**
-	 * Returns information for the given filename and optionally archive source
-	 * in the current file/data.
-	 *
-	 * @param   string $filename the filename to search
-	 * @param   string $source   archive source path of the file
-	 *
-	 * @return  array|boolean  the file info or false on error
-	 * @throws \InvalidArgumentException
-	 * @throws \RuntimeException
-	 */
-	protected function getFileInfo($filename, $source = self::MAIN_SOURCE)
-	{
-		if (strpos($source, self::MAIN_SOURCE) !== 0) {
-			$source = self::MAIN_SOURCE.' > '.$source;
-		}
-		foreach ($this->getArchiveFileList(true) as $file) {
-			if (!empty($file['name']) && empty($file['is_dir'])
-				&& $file['name'] === $filename && $file['source'] === $source
-			) {
-				return $file;
-			}
-		}
-		
-		return false;
 	}
 	
 	/**
@@ -891,44 +875,6 @@ class ArchiveInfo extends ArchiveReader
 	}
 	
 	/**
-	 * Extracts any embedded archives that contain compressed files using the
-	 * configured external clients to allow recursive inspection and extraction.
-	 *
-	 * @return  boolean  false on error
-	 * @throws \RuntimeException
-	 */
-	protected function extractArchives(): bool
-	{
-		if (!$this->reader || !$this->canExtract()) {
-			return false;
-		}
-		
-		foreach ($this->archives as $name => $archive) {
-			if ($archive->isTemporary || !$archive->canExtract()) {
-				continue;
-			}
-			
-			if ($files = $archive->reader->getFileList()) {
-				foreach ($files as $file) {
-					if (!empty($file['compressed']) && empty($file['pass'])) {
-						[$hash, $temp] = $this->getTempFileName("{$name}:{$archive->start}-{$archive->end}");
-						if (!isset($this->tempFiles[$hash])) {
-							$archive->reader->saveRange([$archive->start, $archive->end], $temp);
-							@chmod($temp, 0777);
-							$this->tempFiles[$hash] = $temp;
-						}
-						$archive->open($temp, $this->isFragment);
-						$archive->isTemporary = true;
-						continue 2;
-					}
-				}
-			}
-		}
-		
-		return true;
-	}
-	
-	/**
 	 * Resets the instance variables before parsing new data.
 	 *
 	 * @return  void
@@ -940,9 +886,8 @@ class ArchiveInfo extends ArchiveReader
 			$archive->reset();
 		}
 		parent::reset();
-		$this->archives = [];
+		$this->clearArchiveCache();
 		$this->type = self::TYPE_NONE;
-		$this->isTemporary = false;
 	}
 	
 } // End ArchiveInfo class

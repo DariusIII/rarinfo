@@ -276,6 +276,9 @@ class SzipInfoTest extends TestCase
 	 */
 	protected function getUnzipPath()
 	{
+		if ($path = getenv('RARINFO_7Z')) {
+			return $path;
+		}
 		$unzip = DIRECTORY_SEPARATOR === '\\'
 			? dirname(__FILE__).'\bin\7z\7za.exe'
 			: dirname(__FILE__).'/bin/7z/7za';
@@ -412,6 +415,21 @@ class SzipInfoTest extends TestCase
 		$this->assertSame('32-7615', $file['range']);
 		$this->assertSame(1, $file['pass']);
 		$this->assertSame(0, $file['compressed']);
+	}
+
+	public function testRejectsIncompleteHeadersAndImpossibleCounts(): void
+	{
+		$reader = new SzipInfo;
+		$data = file_get_contents($this->fixturesDir.'/store_method.7z');
+		$this->assertFalse($reader->setData(substr($data, 0, 8)));
+		$this->assertNotEmpty($reader->error);
+		// Reuse the sample start header and replace its next header.
+		$bad = substr($data, 0, 7620)."\x01\x05\xff".pack('V2', 1000000, 0)."\x00";
+		$this->assertFalse($reader->setData($bad));
+		$this->assertStringContainsString('entry count', $reader->error);
+		$this->assertSame([], $reader->getFileList());
+		$this->assertTrue($reader->setData($data));
+		$this->assertCount(2, $reader->getFileList());
 	}
 
 } // End SzipInfoTest

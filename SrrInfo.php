@@ -78,6 +78,9 @@ class SrrInfo extends RarInfo
 	 */
 	protected $markerBlock = "\x69\x69\x69";
 
+	// Only the SRR marker identifies a reconstruction file.
+	protected $markerRar50 = null;
+
 	/**
 	 * List of block names corresponding to SRR block types.
 	 * @var array
@@ -364,6 +367,11 @@ class SrrInfo extends RarInfo
 				}
 				break;
 			}
+		}
+
+		if (empty($this->blocks) || $this->blocks[0]['head_type'] !== self::SRR_BLOCK_MARK) {
+			$this->error = 'No valid SRR marker block was found';
+			return false;
 		}
 
 		// Analysis was successful

@@ -96,7 +96,7 @@ class ZipInfoTest extends TestCase
 		$this->assertSame(1123171948, $files[2]['date']);
 		$this->assertSame(0, $files[2]['pass']);
 		$this->assertSame(1, $files[2]['compressed']);
-		$this->assertSame('177-203', $files[2]['range']);
+		$this->assertSame('177-200', $files[2]['range']);
 		$this->assertSame('1dc53e58', $files[2]['crc32']);
 		$this->assertArrayNotHasKey('is_dir', $files[2]);
 
@@ -105,7 +105,7 @@ class ZipInfoTest extends TestCase
 		$this->assertSame(1152216782, $files[3]['date']);
 		$this->assertSame(0, $files[3]['pass']);
 		$this->assertSame(1, $files[3]['compressed']);
-		$this->assertSame('241-248', $files[3]['range']);
+		$this->assertSame('241-250', $files[3]['range']);
 		$this->assertSame('f40c64db', $files[3]['crc32']);
 		$this->assertArrayNotHasKey('is_dir', $files[3]);
 
@@ -169,6 +169,9 @@ class ZipInfoTest extends TestCase
 	 */
 	protected function getUnzipPath()
 	{
+		if ($path = getenv('RARINFO_7Z')) {
+			return $path;
+		}
 		$unzip = DIRECTORY_SEPARATOR === '\\'
 			? dirname(__FILE__).'\bin\7z\7za.exe'
 			: dirname(__FILE__).'/bin/7z/7za';
@@ -223,6 +226,61 @@ class ZipInfoTest extends TestCase
 		$data = $zip->extractFile($file['name']);
 		$this->assertEmpty($zip->error);
 		$this->assertSame($file['size'], strlen($data));
+	}
+
+	public function testReadsExactlyThePackedBytesAndHandlesEmptyFiles(): void
+	{
+		$zip = new ZipInfo;
+		$data = file_get_contents($this->fixturesDir.'/pecl_test.zip');
+		$this->assertTrue($zip->setData($data));
+		$this->assertSame(substr($data, 177, 24), $zip->getFileData('foobar/baz'));
+		$this->assertSame(substr($data, 241, 10), $zip->getFileData('entry1.txt'));
+		$zip->open($this->fixturesDir.'/encrypted_file.zip');
+		$this->assertSame(24, strlen($zip->getFileData('test_date.txt')));
+		$zip->open($this->fixturesDir.'/unicode_filename.zip');
+		$this->assertArrayNotHasKey('range', $zip->getFileList()[0]);
+		$this->assertSame('', $zip->getFileData('empty_file.txt'));
+		$dest = tempnam(sys_get_temp_dir(), 'out');
+		try {
+			file_put_contents($dest, 'old');
+			$this->assertSame(0, $zip->saveFileData('empty_file.txt', $dest));
+			$this->assertSame('', file_get_contents($dest));
+		} finally {
+			unlink($dest);
+		}
+	}
+
+	public function testExtraFieldsCannotExtendIntoFileData(): void
+	{
+		$zip = new ZipInfo;
+		$data = file_get_contents($this->fixturesDir.'/pecl_test.zip');
+		// The first local record has a three-byte name and 21 bytes of extra fields.
+		$data = substr_replace($data, pack('v', 22), 35, 2);
+		$this->assertFalse($zip->setData($data));
+		$this->assertSame([], $zip->getFileList());
+	}
+
+	public function testFailedClientDoesNotReplaceExistingFile(): void
+	{
+		$zip = new class($this->fixturesDir.'/little_file.zip') extends ZipInfo {
+			public function runClient($script, $destination = null)
+			{
+				return $this->extractWithClient('little_file.txt', $destination, null, '-r '.escapeshellarg($script), false);
+			}
+		};
+		$zip->setExternalClient(PHP_BINARY);
+		$dest = tempnam(sys_get_temp_dir(), 'out');
+		try {
+			file_put_contents($dest, 'original');
+			$this->assertFalse($zip->runClient('echo 123; exit(2);', $dest));
+			$this->assertNotEmpty($zip->error);
+			$this->assertSame('original', file_get_contents($dest));
+			$this->assertSame('0', $zip->runClient('echo 0;'));
+			$this->assertSame(1, $zip->runClient('echo 0;', $dest));
+			$this->assertSame('0', file_get_contents($dest));
+		} finally {
+			unlink($dest);
+		}
 	}
 
 } // End ZipInfoTest
