@@ -366,7 +366,7 @@ class ZipInfo extends ArchiveReader
 	 */
 	public function extractFile(string $filename, ?string $destination = null, ?string $password = null)
 	{
-		return $this->extractWithClient($filename, $destination, $password, 'e -so -bd -y -tzip', false);
+		return $this->extractWithClient($filename, $destination, $password, 'e -so -bd -y -spd -tzip', false);
 	}
 
 	/**
@@ -411,22 +411,6 @@ class ZipInfo extends ArchiveReader
 		}
 
 		return $ret;
-	}
-
-	/**
-	 * Returns information for the given filename in the current file/data.
-	 *
-	 * @param   string  $filename  the filename to search
-	 * @return  array|boolean  the file info or false on error
-	 */
-	protected function getFileInfo($filename)
-	{
-		foreach ($this->getFileList(true) as $file) {
-			if (isset($file['name']) && $file['name'] === $filename) {
-				return $file;
-			}
-		}
-		return false;
 	}
 
 	/**

@@ -1055,6 +1055,42 @@ class ArchiveInfoTest extends TestCase
 		$this->assertSame($child, $archive->getArchiveFromSource('commented.rar'));
 	}
 
+	public function testOnlyTheDetectedFormatNeedsItsClient(): void
+	{
+		$archive = new ArchiveInfo;
+		$archive->setExternalClients([ArchiveInfo::TYPE_RAR => $this->fixturesDir.'/missing-unrar']);
+		$this->assertTrue($archive->open($this->fixturesDir.'/zip/little_file.zip'));
+		$this->assertSame(ArchiveInfo::TYPE_ZIP, $archive->type);
+		$this->assertTrue($archive->setData(file_get_contents($this->fixturesDir.'/szip/store_method.7z')));
+		$this->assertSame(ArchiveInfo::TYPE_SZIP, $archive->type);
+	}
+
+	public function testEncryptedSevenZipIsRecognizedWithAClient(): void
+	{
+		$archive = new ArchiveInfo;
+		$archive->setExternalClients([ArchiveInfo::TYPE_SZIP => PHP_BINARY]);
+		$this->assertTrue($archive->open($this->fixturesDir.'/szip/encrypted_headers.7z'));
+		$this->assertSame(ArchiveInfo::TYPE_SZIP, $archive->type);
+		$this->assertSame(1, $archive->getSummary()['is_encrypted']);
+		$this->assertSame([], $archive->getFileList());
+	}
+
+	/** @group external */
+	public function testExternalExtractionUsesTheUntruncatedMemberName(): void
+	{
+		if (!($sevenZip = $this->get7zPath())) {
+			$this->markTestSkipped();
+		}
+		$archive = new ArchiveInfo;
+		$archive->setExternalClients([ArchiveInfo::TYPE_ZIP => $sevenZip]);
+		$archive->setMaxFilenameLength(4);
+		$this->assertTrue($archive->open($this->fixturesDir.'/zip/little_file.zip'));
+		$this->assertSame('litt', $archive->getFileList()[0]['name']);
+		$this->assertSame("Some text.\n", $archive->extractFile('litt'));
+		$this->assertSame("Some text.\n", $archive->extractFile('little_file.txt'));
+		$this->assertSame('litt', $archive->getFileList()[0]['name']);
+	}
+
 	public function testReaderLimitsApplyToFacadeAndEmbeddedReaders(): void
 	{
 		$archive = new ArchiveInfo;

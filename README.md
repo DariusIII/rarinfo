@@ -37,8 +37,9 @@ foreach ($archive->getArchiveFileList() as $entry) {
   of input retained by `setData()`. It does not cap decompressed output.
 - The optional third argument to either method is a zero-based inclusive
   range. For example, `[0, 0]` selects only the first byte.
-- Filenames default to 256 bytes. Set a larger limit before opening an archive
-  if truncation could hide extensions or make different names look identical.
+- Listings show up to 256 bytes per filename by default. Raise the limit before
+  opening an archive if truncation could hide extensions. A unique shortened
+  name resolves to the complete path for extraction. Ambiguous names fail.
 - `getArchiveFileList()` returns a flat list. Pass `true, true` to include
   metadata from embedded SRR, SFV and PAR2 files. Use the returned `source`
   with `getFileData('file.txt', 'main > commented.rar')` or
@@ -49,7 +50,8 @@ foreach ($archive->getArchiveFileList() as $entry) {
 ## External extraction
 
 Configure executable paths before opening the archive, especially for encoded
-7z headers. Adjust these paths for your system.
+7z headers. Only the detected format uses its configured client. Encrypted
+7z headers remain identifiable without a password. Adjust these paths for your system.
 
 ```php
 $archive = new ArchiveInfo();
@@ -66,7 +68,8 @@ if (!$archive->open('example.rar') ||
 ```
 
 Choose the destination path in your application. A successful save replaces
-the destination with a private file and returns the byte count. Without a
+the destination with a private file and returns the byte count. External extraction
+requires a successful client exit and the expected number of bytes. Without a
 destination, `extractFile()` returns the full output in memory. Check for
 `=== false` to distinguish errors from empty output. Automatic recursion
 does not decrypt password-protected children. Direct `SzipInfo` callers can

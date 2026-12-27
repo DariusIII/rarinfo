@@ -364,7 +364,7 @@ class SzipInfo extends ArchiveReader
 	 */
 	public function extractFile(string $filename, ?string $destination = null, ?string $password = null)
 	{
-		return $this->extractWithClient($filename, $destination, $password, 'e -so -bd -y -t7z', false);
+		return $this->extractWithClient($filename, $destination, $password, 'e -so -bd -y -spd -t7z', false);
 	}
 
 	/**
@@ -1451,22 +1451,6 @@ class SzipInfo extends ArchiveReader
 		foreach ($this->headers as $header) {
 			if ($header['type'] === self::PROPERTY_FILES_INFO) {
 				return $header;
-			}
-		}
-		return false;
-	}
-
-	/**
-	 * Returns information for the given filename in the current file/data.
-	 *
-	 * @param   string  $filename  the filename to search
-	 * @return  array|boolean  the file info or false on error
-	 */
-	protected function getFileInfo($filename)
-	{
-		foreach ($this->getFileList(true) as $file) {
-			if (isset($file['name']) && $file['name'] === $filename) {
-				return $file;
 			}
 		}
 		return false;

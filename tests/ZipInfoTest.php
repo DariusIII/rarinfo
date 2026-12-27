@@ -1,5 +1,6 @@
 <?php
 
+use dariusiii\rarinfo\ArchiveInfo;
 use dariusiii\rarinfo\ZipInfo;
 use PHPUnit\Framework\TestCase;
 
@@ -260,6 +261,35 @@ class ZipInfoTest extends TestCase
 		$this->assertSame([], $zip->getFileList());
 	}
 
+	private function storedEntry(string $name, string $bytes): string
+	{
+		return "PK\x03\x04".pack('vvvvvVVVvv', 20, 0, 0, 0, 0, crc32($bytes),
+			strlen($bytes), strlen($bytes), strlen($name), 0).$name.$bytes;
+	}
+
+	public function testDuplicateNestedNamesCannotSelectTheWrongArchive(): void
+	{
+		$archive = new ArchiveInfo;
+		$first = $this->storedEntry('child.zip', $this->storedEntry('file.txt', 'a'));
+		$second = $this->storedEntry('child.zip', $this->storedEntry('file.txt', 'b'));
+		$this->assertTrue($archive->setData($first.$second));
+		$this->assertFalse($archive->getArchive('child.zip'));
+		$this->assertSame([], $archive->getArchiveList());
+		$this->assertFalse($archive->getFileData('file.txt', 'main > child.zip'));
+	}
+
+	public function testAmbiguousDisplayNamesAreNotExtracted(): void
+	{
+		$zip = new ZipInfo;
+		$zip->setMaxFilenameLength(4);
+		$zip->setExternalClient(PHP_BINARY);
+		$this->assertTrue($zip->setData($this->storedEntry('test.a', 'a').$this->storedEntry('test.b', 'b')));
+		$this->assertFalse($zip->getFileData('test'));
+		$this->assertFalse($zip->extractFile('test'));
+		$this->assertSame('b', $zip->getFileData('test.b'));
+		$this->assertSame('test', $zip->getFileList()[0]['name']);
+	}
+
 	public function testFailedClientDoesNotReplaceExistingFile(): void
 	{
 		$zip = new class($this->fixturesDir.'/little_file.zip') extends ZipInfo {
@@ -275,6 +305,15 @@ class ZipInfoTest extends TestCase
 			$this->assertFalse($zip->runClient('echo 123; exit(2);', $dest));
 			$this->assertNotEmpty($zip->error);
 			$this->assertSame('original', file_get_contents($dest));
+			foreach (['', 'echo 0;', 'echo str_repeat("x", 12);'] as $script) {
+				$this->assertFalse($zip->runClient($script, $dest));
+				$this->assertNotEmpty($zip->error);
+				$this->assertSame('original', file_get_contents($dest));
+				$this->assertFalse($zip->runClient($script));
+			}
+
+			// A single ASCII zero is a valid, complete one-byte member.
+			$this->assertTrue($zip->setData($this->storedEntry('little_file.txt', '0')));
 			$this->assertSame('0', $zip->runClient('echo 0;'));
 			$this->assertSame(1, $zip->runClient('echo 0;', $dest));
 			$this->assertSame('0', file_get_contents($dest));

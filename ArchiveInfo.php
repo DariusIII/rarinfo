@@ -354,9 +354,11 @@ class ArchiveInfo extends ArchiveReader
 		
 		if (!$this->archivesScanned) {
 			$archives = [];
-			foreach ($this->reader->getFileList() as $file) {
+			$files = $this->reader->getFileList();
+			$counts = array_count_values(array_column($files, 'name'));
+			foreach ($files as $file) {
 				$name = $file['name'];
-				if (!isset($file['range']) || !$this->matchesExtension($name) || isset($archives[$name])) {
+				if (!isset($file['range']) || !$this->matchesExtension($name) || $counts[$name] !== 1) {
 					continue;
 				}
 				$archive = $this->archives[$name] ?? $this->openEmbeddedArchive($file);
@@ -402,16 +404,15 @@ class ArchiveInfo extends ArchiveReader
 			return $this->archives[$filename];
 		}
 		
-		foreach ($this->reader->getFileList() as $file) {
-			if ($file['name'] === $filename && isset($file['range'])) {
-				$archive = $this->openEmbeddedArchive($file);
-				if ($this->matchesExtension($filename) && ($archive->type !== self::TYPE_NONE || empty($archive->readers))) {
-					$this->archives[$filename] = $archive;
-				}
-				return $archive;
-			}
+		$file = $this->reader->getFileInfo($filename);
+		if (!isset($file['range'])) {
+			return false;
 		}
-		return false;
+		$archive = $this->openEmbeddedArchive($file);
+		if ($this->matchesExtension($filename) && ($archive->type !== self::TYPE_NONE || empty($archive->readers))) {
+			$this->archives[$filename] = $archive;
+		}
+		return $archive;
 	}
 
 	private function matchesExtension($filename): bool
@@ -806,19 +807,18 @@ class ArchiveInfo extends ArchiveReader
 	{
 		$range = [$this->start, $this->end];
 		
+		$open = function ($reader) use ($range) {
+			return $this->file
+				? $reader->open($this->file, $this->isFragment, $range)
+				: $reader->setData($this->data, $this->isFragment, $range);
+		};
+
 		foreach ($this->readers as $type => $class) {
-			
-			// Analyze the source with a new reader
+			// Probe without external clients. A client for another format may be unavailable.
 			$reader = new $class;
 			$reader->setMaxReadBytes($this->maxReadBytes);
 			$reader->setMaxFilenameLength($this->maxFilenameLength);
-			if (!empty($this->externalClients[$type])) {
-				$reader->setExternalClient($this->externalClients[$type]);
-			}
-			$opened = $this->file
-				? $reader->open($this->file, $this->isFragment, $range)
-				: $reader->setData($this->data, $this->isFragment, $range);
-			if (!$opened || $reader->error) {
+			if (!$open($reader) || $reader->error) {
 				continue;
 			}
 			
@@ -836,7 +836,22 @@ class ArchiveInfo extends ArchiveReader
 			}
 		}
 		
-		return isset($this->reader);
+		if (!$this->reader) {
+			return false;
+		}
+		$client = $this->externalClients[$this->type] ?? '';
+		if ($client && method_exists($this->reader, 'setExternalClient')) {
+			$this->reader->setExternalClient($client);
+			// Only a compressed, unencrypted 7z header needs a second pass with the client.
+			// Encrypted headers must remain identifiable without a password.
+			if ($this->reader instanceof SzipInfo && !$this->reader->isEncrypted
+				&& $this->reader->getSummary()['enc_header'] && !$open($this->reader)) {
+				$this->reader = null;
+				$this->type = self::TYPE_NONE;
+				return false;
+			}
+		}
+		return true;
 	}
 	
 	/**

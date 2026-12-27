@@ -701,6 +701,30 @@ abstract class ArchiveReader
 		});
 	}
 
+	/** Resolve one exact name or a unique display name without passing a truncated path to a client. */
+	protected function getFileInfo($filename)
+	{
+		$limit = $this->maxFilenameLength;
+		try {
+			$this->maxFilenameLength = PHP_INT_MAX;
+			$files = $this->getFileList(true);
+		} finally {
+			$this->maxFilenameLength = $limit;
+		}
+
+		$match = false;
+		foreach ($files as $file) {
+			if (!isset($file['name']) || ($file['name'] !== $filename && substr($file['name'], 0, $limit) !== $filename)) {
+				continue;
+			}
+			if ($match !== false) {
+				return false;
+			}
+			$match = $file;
+		}
+		return $match;
+	}
+
 	/** Read a raw file entry, including a stored file with no payload. */
 	protected function readFileEntry($filename, $destination = null)
 	{
@@ -789,6 +813,11 @@ abstract class ArchiveReader
 			$this->error = "Could not find file info for: ({$filename})";
 			return false;
 		}
+		$filename = $info['name'];
+		if (strpos($filename, "\0") !== false || ($unrar && strpbrk($filename, '*?') !== false)) {
+			$this->error = 'Cannot extract this member by its literal name';
+			return false;
+		}
 		if ($password === null && !empty($info['pass'])) {
 			$this->error = "The file is passworded: ({$filename})";
 			return false;
@@ -821,8 +850,14 @@ abstract class ArchiveReader
 				$this->error = 'Could not start external client';
 				return false;
 			}
-			$nextChunk = function () use ($pipe, $errorFile) {
+			$remaining = $info['size'];
+			$nextChunk = function () use ($pipe, $errorFile, &$remaining) {
 				$chunk = $pipe->read(65536, false);
+				$remaining -= strlen($chunk);
+				if ($remaining < 0) {
+					$this->error = 'External client returned more data than expected';
+					return false;
+				}
 				if ($chunk !== '' && !$pipe->error) {
 					return $chunk;
 				}
@@ -832,6 +867,10 @@ abstract class ArchiveReader
 					if ($this->error === '') {
 						$this->error = "External client exited with status {$pipe->exitCode}";
 					}
+					return false;
+				}
+				if ($remaining > 0) {
+					$this->error = 'External client returned incomplete file data';
 					return false;
 				}
 				return '';
