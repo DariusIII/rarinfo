@@ -417,6 +417,27 @@ class SzipInfoTest extends TestCase
 		$this->assertSame(0, $file['compressed']);
 	}
 
+	public function testRejectsImpossibleCountsInCompleteFragmentHeaders(): void
+	{
+		// The entire next header is present, but there is no room for 4096 entries.
+		$header = "\x01\x05\xc0\x00\x10\x00\x00";
+		$start = pack('V5', 0, 0, strlen($header), 0, crc32($header));
+		$data = SzipInfo::MARKER_SIGNATURE."\x00\x04".pack('V', crc32($start)).$start.$header;
+
+		$reader = new SzipInfo;
+		$this->assertFalse($reader->setData($data, true));
+		$this->assertStringContainsString('entry count', $reader->error);
+	}
+
+	public function testAcceptsTruncatedNextHeaderInFragmentMode(): void
+	{
+		$data = file_get_contents($this->fixturesDir.'/store_method.7z');
+		$reader = new SzipInfo;
+		$this->assertTrue($reader->setData(substr($data, 0, -20), true), $reader->error);
+		$this->assertEmpty($reader->error);
+		$this->assertNotEmpty($reader->getHeaders());
+	}
+
 	public function testRejectsIncompleteHeadersAndImpossibleCounts(): void
 	{
 		$reader = new SzipInfo;
